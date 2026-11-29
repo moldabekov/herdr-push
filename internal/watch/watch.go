@@ -1,0 +1,197 @@
+// Package watch turns herdr status changes into notifications.
+package watch
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+)
+
+// Event decides whether a change from prev to cur is worth telling someone:
+// blocked or error when it becomes that, and done when a turn ends.
+//
+// herdr reports a finished turn as idle instead of done when the person is
+// already looking at the pane, so working or blocked to idle counts as done
+// too. done followed by idle is the same turn and does not notify again.
+func Event(prev, cur string) string {
+	if cur == prev {
+		return ""
+	}
+	switch cur {
+	case "blocked":
+		return "blocked"
+	case "error":
+		return "error"
+	case "done":
+		return "done"
+	case "idle":
+		if prev == "working" || prev == "blocked" {
+			return "done"
+		}
+	}
+	return ""
+}
+
+// Target is one service and the events it takes.
+type Target struct {
+	Notifier notify.Notifier
+	Wants    func(event string) bool
+}
+
+// Sent is called after a delivery, so a reply can be matched to its agent.
+type SentFunc func(n notify.Notifier, s notify.Sent, a herdr.Agent)
+
+// Watcher follows backends and notifies targets.
+type Watcher struct {
+	Backends    []herdr.Backend
+	Targets     []Target
+	ScreenLines int
+	Cooldown    time.Duration
+	OnSent      SentFunc
+	Logf        func(format string, args ...any)
+	Now         func() time.Time
+
+	mu    sync.Mutex
+	state map[string]string    // agent key -> last state
+	last  map[string]time.Time // agent key + event -> last notification
+	seen  map[string]herdr.Agent
+}
+
+func (w *Watcher) logf(format string, args ...any) {
+	if w.Logf != nil {
+		w.Logf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+func (w *Watcher) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+	return time.Now()
+}
+
+// Agent returns the last known state of an agent.
+func (w *Watcher) Agent(key string) (herdr.Agent, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a, ok := w.seen[key]
+	return a, ok
+}
+
+// Agents returns every agent with a status.
+func (w *Watcher) Agents() []herdr.Agent {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []herdr.Agent
+	for _, a := range w.seen {
+		if a.State != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// Observe records an agent's state and reports the event to notify, if any.
+func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == nil {
+		w.state, w.last, w.seen = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}
+	}
+	key := a.Key()
+	prev, known := w.state[key]
+	w.state[key] = a.State
+	w.seen[key] = a
+	if initial || !known && a.State != "blocked" {
+		// A snapshot is not a change. An agent first seen mid-stream that is
+		// already blocked still waits for someone, so that one notifies.
+		return ""
+	}
+	ev := Event(prev, a.State)
+	if ev == "" {
+		return ""
+	}
+	if t, ok := w.last[key+" "+ev]; ok && w.now().Sub(t) < w.Cooldown {
+		return ""
+	}
+	w.last[key+" "+ev] = w.now()
+	return ev
+}
+
+// Notify builds the message for an event and sends it to every target that
+// wants it.
+func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) {
+	m := notify.Message{
+		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
+		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
+	}
+	if w.ScreenLines > 0 && b != nil {
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if screen, err := b.Read(rctx, a.Address, w.ScreenLines); err == nil {
+			m.Screen = screen
+		}
+		cancel()
+	}
+	for _, t := range w.Targets {
+		if !t.Wants(event) {
+			continue
+		}
+		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		s, err := t.Notifier.Send(sctx, m)
+		cancel()
+		if err != nil {
+			w.logf("%s: %s %s: %v", t.Notifier.Name(), event, a.Key(), err)
+			continue
+		}
+		w.logf("%s: %s %s (%s)", t.Notifier.Name(), event, a.Key(), m.Where)
+		if w.OnSent != nil {
+			w.OnSent(t.Notifier, s, a)
+		}
+	}
+}
+
+// Run follows every backend until ctx ends, reconnecting after errors.
+func (w *Watcher) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, b := range w.Backends {
+		wg.Add(1)
+		go func(b herdr.Backend) {
+			defer wg.Done()
+			w.follow(ctx, b)
+		}(b)
+	}
+	wg.Wait()
+}
+
+func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
+	backoff := time.Second
+	for ctx.Err() == nil {
+		started := w.now()
+		err := b.Watch(ctx, func(a herdr.Agent, initial bool) {
+			if ev := w.Observe(a, initial); ev != "" {
+				go w.Notify(ctx, b, a, ev)
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if w.now().Sub(started) > time.Minute {
+			backoff = time.Second
+		}
+		w.logf("%s: %v; reconnecting in %s", b.Name(), err, backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}

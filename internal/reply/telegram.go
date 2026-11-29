@@ -1,0 +1,236 @@
+// Package reply lets a person answer an agent by replying to its notification.
+package reply
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+)
+
+// Lookup finds the backend and current state of an agent by key.
+type Lookup func(key string) (herdr.Backend, herdr.Agent, bool)
+
+// Telegram receives messages from one chat through long polling. Only that
+// chat is listened to; messages from anywhere else are dropped unread.
+type Telegram struct {
+	Bot         *notify.Telegram
+	Lookup      Lookup
+	Agents      func() []herdr.Agent
+	ScreenLines int
+	Logf        func(format string, args ...any)
+
+	mu      sync.Mutex
+	targets map[int64]string // notification message id -> agent key
+	order   []int64
+}
+
+const keepTargets = 1000
+
+// Remember maps a delivered notification to its agent.
+func (t *Telegram) Remember(messageID int64, key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.targets == nil {
+		t.targets = map[int64]string{}
+	}
+	t.targets[messageID] = key
+	t.order = append(t.order, messageID)
+	for len(t.order) > keepTargets {
+		delete(t.targets, t.order[0])
+		t.order = t.order[1:]
+	}
+}
+
+func (t *Telegram) target(messageID int64) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k, ok := t.targets[messageID]
+	return k, ok
+}
+
+type update struct {
+	UpdateID int64    `json:"update_id"`
+	Message  *message `json:"message"`
+}
+
+type message struct {
+	MessageID int64 `json:"message_id"`
+	Chat      struct {
+		ID int64 `json:"id"`
+	} `json:"chat"`
+	Text           string   `json:"text"`
+	ReplyToMessage *message `json:"reply_to_message"`
+}
+
+func (t *Telegram) logf(format string, args ...any) {
+	if t.Logf != nil {
+		t.Logf(format, args...)
+	}
+}
+
+// Run polls for messages until ctx ends.
+func (t *Telegram) Run(ctx context.Context) {
+	var offset int64
+	// Skip whatever was sent while herdr-push was not running: an old reply
+	// must not reach an agent that has moved on.
+	var pending []update
+	if err := t.Bot.Call(ctx, "getUpdates", map[string]any{"offset": -1, "timeout": 0}, &pending); err == nil && len(pending) > 0 {
+		offset = pending[len(pending)-1].UpdateID + 1
+	}
+	backoff := time.Second
+	for ctx.Err() == nil {
+		var ups []update
+		pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
+		err := t.Bot.Call(pctx, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message"}}, &ups)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			t.logf("telegram replies: %v; retrying in %s", err, backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < time.Minute {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = time.Second
+		for _, u := range ups {
+			offset = u.UpdateID + 1
+			if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
+				t.handle(ctx, u.Message)
+			}
+		}
+	}
+}
+
+func (t *Telegram) say(ctx context.Context, replyTo int64, text string) {
+	if _, err := t.Bot.SendText(ctx, text, replyTo); err != nil {
+		t.logf("telegram replies: %v", err)
+	}
+}
+
+const help = `<b>herdr-push</b>
+Reply to a notification to type into that agent and press Enter.
+In a reply:
+/keys esc · /keys down enter · /keys ctrl+c — press keys
+/read — show its screen now
+Anywhere:
+/agents — list agents and their state`
+
+// handle acts on one message from the configured chat.
+func (t *Telegram) handle(ctx context.Context, m *message) {
+	text := strings.TrimSpace(m.Text)
+	if text == "" {
+		return
+	}
+	cmd, arg, _ := strings.Cut(text, " ")
+	cmd = strings.SplitN(cmd, "@", 2)[0] // /keys@my_bot
+	switch cmd {
+	case "/start", "/help":
+		t.say(ctx, m.MessageID, help)
+		return
+	case "/agents":
+		t.say(ctx, m.MessageID, t.list())
+		return
+	}
+	if m.ReplyToMessage == nil {
+		t.say(ctx, m.MessageID, "Reply to a notification to answer that agent. /help shows what else works.")
+		return
+	}
+	key, ok := t.target(m.ReplyToMessage.MessageID)
+	if !ok {
+		t.say(ctx, m.MessageID, "I don't know which agent that message was about (it may be older than this herdr-push run). Reply to a newer notification.")
+		return
+	}
+	b, a, ok := t.Lookup(key)
+	if !ok {
+		t.say(ctx, m.MessageID, "That agent is gone.")
+		return
+	}
+	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	switch cmd {
+	case "/read":
+		screen, err := b.Read(actx, a.Address, max(t.ScreenLines, 20))
+		if err != nil {
+			t.say(ctx, m.MessageID, "Couldn't read it: "+html.EscapeString(err.Error()))
+			return
+		}
+		t.say(ctx, m.MessageID, "<pre>"+html.EscapeString(tail(screen, 3500))+"</pre>")
+	case "/keys":
+		keys := strings.Fields(arg)
+		if len(keys) == 0 {
+			t.say(ctx, m.MessageID, "Name the keys, e.g. /keys esc or /keys down enter")
+			return
+		}
+		if err := b.Keys(actx, a.Address, keys); err != nil {
+			t.say(ctx, m.MessageID, "Couldn't press them: "+html.EscapeString(err.Error()))
+			return
+		}
+		t.say(ctx, m.MessageID, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(label(a)))
+		t.logf("telegram: keys %s -> %s", strings.Join(keys, " "), a.Key())
+	default:
+		if err := b.Send(actx, a.Address, text, a.State == "blocked"); err != nil {
+			t.say(ctx, m.MessageID, "Couldn't send it: "+html.EscapeString(err.Error()))
+			return
+		}
+		t.say(ctx, m.MessageID, "📨 Sent to "+html.EscapeString(label(a)))
+		t.logf("telegram: sent %d characters -> %s", len(text), a.Key())
+	}
+}
+
+func label(a herdr.Agent) string {
+	if a.Where != "" {
+		return a.Where + " · " + a.Name()
+	}
+	return a.Address + " · " + a.Name()
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	start := len(s) - n
+	for start < len(s) && s[start]&0xC0 == 0x80 { // not inside a UTF-8 rune
+		start++
+	}
+	return "…" + s[start:]
+}
+
+func (t *Telegram) list() string {
+	agents := t.Agents()
+	if len(agents) == 0 {
+		return "No agents with a status right now."
+	}
+	rank := map[string]int{"blocked": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
+	sort.Slice(agents, func(i, j int) bool {
+		ri, rj := rank[agents[i].State], rank[agents[j].State]
+		if ri != rj {
+			return ri < rj
+		}
+		return label(agents[i]) < label(agents[j])
+	})
+	icon := map[string]string{"blocked": "⚠️", "error": "❌", "working": "⏳", "done": "✅", "idle": "💤"}
+	var b strings.Builder
+	for _, a := range agents {
+		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), a.State)
+		if a.Title != "" {
+			b.WriteString(": " + html.EscapeString(a.Title))
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
+}

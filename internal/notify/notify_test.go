@@ -1,0 +1,165 @@
+package notify
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type captured struct {
+	path   string
+	header http.Header
+	body   []byte
+}
+
+func server(t *testing.T, respond string) (*httptest.Server, *[]captured) {
+	t.Helper()
+	var got []captured
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = append(got, captured{r.URL.Path, r.Header.Clone(), b})
+		_, _ = io.WriteString(w, respond)
+	}))
+	t.Cleanup(s.Close)
+	return s, &got
+}
+
+var blocked = Message{
+	Event: "blocked", Source: "core", Address: "t7", App: "claude-code", Title: "Fix <tests>",
+	Where: "api / 1", Kind: "permission", Msg: "Run rm -rf build?", Screen: "Allow?\n1. Yes\n2. No",
+}
+
+func TestHeadline(t *testing.T) {
+	if got := blocked.Headline(); got != "⚠️ api / 1 · claude-code needs permission" {
+		t.Errorf("blocked = %q", got)
+	}
+	done := Message{Event: "done", Address: "t7"}
+	if got := done.Headline(); got != "✅ t7 · agent is done" {
+		t.Errorf("done = %q", got)
+	}
+	if got := blocked.Detail(); got != "Fix <tests> — Run rm -rf build?" {
+		t.Errorf("detail = %q", got)
+	}
+}
+
+func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":99}}`)
+	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, ReplyHint: true}
+	sent, err := tg.Send(context.Background(), blocked)
+	if err != nil || sent.ID != "99" {
+		t.Fatalf("Send = %+v, %v", sent, err)
+	}
+	c := (*got)[0]
+	if c.path != "/botT0K/sendMessage" {
+		t.Errorf("path = %s", c.path)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(c.body, &body)
+	text := body["text"].(string)
+	if body["chat_id"] != "123" || body["parse_mode"] != "HTML" {
+		t.Errorf("body = %v", body)
+	}
+	for _, want := range []string{"Fix &lt;tests&gt;", "<pre>Allow?\n1. Yes\n2. No</pre>", "Reply to answer"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("text %q lacks %q", text, want)
+		}
+	}
+}
+
+func TestTelegramReportsAPIErrors(t *testing.T) {
+	s, _ := server(t, `{"ok":false,"description":"Bad Request: chat not found"}`)
+	_, err := (&Telegram{Token: "x", ChatID: "1", API: s.URL}).Send(context.Background(), blocked)
+	if err == nil || !strings.Contains(err.Error(), "chat not found") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDiscordAndSlack(t *testing.T) {
+	s, got := server(t, "ok")
+	if _, err := (&Discord{URL: s.URL + "/d"}).Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Slack{URL: s.URL + "/s"}).Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	var d, sl map[string]any
+	_ = json.Unmarshal((*got)[0].body, &d)
+	_ = json.Unmarshal((*got)[1].body, &sl)
+	if c := d["content"].(string); !strings.HasPrefix(c, "**⚠️ api / 1") || !strings.Contains(c, "```\nAllow?") {
+		t.Errorf("discord content = %q", c)
+	}
+	if am := d["allowed_mentions"].(map[string]any); len(am["parse"].([]any)) != 0 {
+		t.Errorf("discord must not ping anyone: %v", am)
+	}
+	if txt := sl["text"].(string); !strings.Contains(txt, "Fix &lt;tests&gt;") || !strings.Contains(txt, "```Allow?") {
+		t.Errorf("slack text = %q", txt)
+	}
+}
+
+func TestNtfyAndBark(t *testing.T) {
+	s, got := server(t, "{}")
+	if _, err := (&Ntfy{Server: s.URL, Topic: "mytopic", Token: "tk"}).Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Bark{Server: s.URL, DeviceKey: "dk"}).Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	n := (*got)[0]
+	if n.path != "/mytopic" || n.header.Get("Priority") != "high" || n.header.Get("Authorization") != "Bearer tk" || !strings.Contains(n.header.Get("Title"), "needs permission") {
+		t.Errorf("ntfy request = %s %v", n.path, n.header)
+	}
+	var b map[string]any
+	_ = json.Unmarshal((*got)[1].body, &b)
+	if (*got)[1].path != "/push" || b["device_key"] != "dk" || b["level"] != "timeSensitive" {
+		t.Errorf("bark body = %v", b)
+	}
+}
+
+func TestWebhookSignsTheBody(t *testing.T) {
+	s, got := server(t, "")
+	w := &Webhook{URL: s.URL, Secret: "k", Headers: map[string]string{"X-Team": "a"}}
+	if _, err := w.Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	c := (*got)[0]
+	mac := hmac.New(sha256.New, []byte("k"))
+	mac.Write(c.body)
+	if c.header.Get("X-Herdr-Push-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) || c.header.Get("X-Team") != "a" {
+		t.Errorf("headers = %v", c.header)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(c.body, &body)
+	if body["event"] != "blocked" || body["address"] != "t7" || body["headline"] == "" {
+		t.Errorf("body = %v", body)
+	}
+}
+
+func TestHTTPErrorsAreReported(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusForbidden)
+	}))
+	defer s.Close()
+	if _, err := (&Slack{URL: s.URL}).Send(context.Background(), blocked); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTruncationKeepsRunesWhole(t *testing.T) {
+	s := strings.Repeat("中", 100)
+	if got := truncate(s, 31); !strings.HasSuffix(got, "…") || !utf8Valid(got) || len(got) > 31 {
+		t.Errorf("truncate = %q (%d)", got, len(got))
+	}
+	long := strings.Repeat("line\n", 500) + "Allow?"
+	if got := keepTail(long, 100); !strings.HasSuffix(got, "Allow?") || len(got) > 100 {
+		t.Errorf("keepTail = %q", got)
+	}
+}
+
+func utf8Valid(s string) bool { return strings.ToValidUTF8(s, "�") == s }

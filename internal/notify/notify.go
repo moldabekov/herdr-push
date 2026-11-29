@@ -1,0 +1,361 @@
+// Package notify sends agent notifications to chat and push services.
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Message is one notification about one agent.
+type Message struct {
+	Event   string `json:"event"`   // blocked, done or error
+	Source  string `json:"source"`  // core or tui
+	Address string `json:"address"` // terminal or pane address
+	App     string `json:"app"`
+	Title   string `json:"title"`
+	Where   string `json:"where"`
+	Kind    string `json:"kind,omitempty"` // permission, question or auth
+	Msg     string `json:"msg,omitempty"`
+	Screen  string `json:"screen,omitempty"` // the last lines of the agent's screen
+	Time    string `json:"time"`
+}
+
+// Headline is the first line of a notification, e.g. "⚠️ api / 1 · claude-code needs you".
+func (m Message) Headline() string {
+	name := m.App
+	if name == "" {
+		name = "agent"
+	}
+	where := m.Where
+	if where == "" {
+		where = m.Address
+	}
+	switch m.Event {
+	case "blocked":
+		need := "needs you"
+		if m.Kind != "" {
+			need = "needs " + m.Kind
+		}
+		return fmt.Sprintf("⚠️ %s · %s %s", where, name, need)
+	case "error":
+		return fmt.Sprintf("❌ %s · %s hit an error", where, name)
+	case "test":
+		return "🔔 herdr-push test"
+	default:
+		return fmt.Sprintf("✅ %s · %s is done", where, name)
+	}
+}
+
+// Detail is the line under the headline: what the agent works on and said.
+func (m Message) Detail() string {
+	var parts []string
+	if m.Title != "" {
+		parts = append(parts, m.Title)
+	}
+	if m.Msg != "" && m.Msg != m.Title {
+		parts = append(parts, m.Msg)
+	}
+	return strings.Join(parts, " — ")
+}
+
+// Sent identifies a delivered message, for services that can receive replies.
+type Sent struct {
+	ID string // e.g. the Telegram message id
+}
+
+// Notifier delivers messages to one service.
+type Notifier interface {
+	Name() string
+	Send(ctx context.Context, m Message) (Sent, error)
+}
+
+// Client is the HTTP client notifiers use.
+var Client = &http.Client{Timeout: 15 * time.Second}
+
+func post(ctx context.Context, url string, body []byte, header http.Header) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
+	}
+	return out, nil
+}
+
+func jsonBody(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+// truncate cuts s to at most n bytes on a rune boundary, marking the cut.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n - len("…")
+	for cut > 0 && !utf8Start(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
+
+// keepTail cuts s from the front so the last lines, where the question is, survive.
+func keepTail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	start := len(s) - (n - len("…\n"))
+	for start < len(s) && !utf8Start(s[start]) {
+		start++
+	}
+	if i := strings.IndexByte(s[start:], '\n'); i >= 0 && i < 200 {
+		start += i + 1
+	}
+	return "…\n" + s[start:]
+}
+
+func fence(s string) string { return strings.ReplaceAll(s, "```", "``\u200b`") }
+
+// Telegram sends through a bot to one chat.
+type Telegram struct {
+	Token  string
+	ChatID string
+	API    string // https://api.telegram.org unless set (for tests)
+	// ReplyHint adds a line saying how to answer, when replies are on.
+	ReplyHint bool
+}
+
+func (t *Telegram) Name() string { return "telegram" }
+
+func (t *Telegram) api() string {
+	if t.API != "" {
+		return strings.TrimRight(t.API, "/")
+	}
+	return "https://api.telegram.org"
+}
+
+// Call invokes a Bot API method and decodes its result.
+func (t *Telegram) Call(ctx context.Context, method string, params any, result any) error {
+	out, err := post(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil)
+	if err != nil {
+		return fmt.Errorf("telegram %s: %w", method, err)
+	}
+	var resp struct {
+		OK          bool            `json:"ok"`
+		Result      json.RawMessage `json:"result"`
+		Description string          `json:"description"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return fmt.Errorf("telegram %s: %w", method, err)
+	}
+	if !resp.OK {
+		return fmt.Errorf("telegram %s: %s", method, resp.Description)
+	}
+	if result != nil {
+		return json.Unmarshal(resp.Result, result)
+	}
+	return nil
+}
+
+// Text renders a message as Telegram HTML.
+func (t *Telegram) Text(m Message, reply bool) string {
+	var b strings.Builder
+	b.WriteString("<b>" + html.EscapeString(m.Headline()) + "</b>")
+	if d := m.Detail(); d != "" {
+		b.WriteString("\n" + html.EscapeString(truncate(d, 300)))
+	}
+	if m.Screen != "" {
+		b.WriteString("\n<pre>" + html.EscapeString(keepTail(m.Screen, 3000)) + "</pre>")
+	}
+	if reply && m.Event != "test" {
+		b.WriteString("\n<i>Reply to answer · /keys esc · /read</i>")
+	}
+	return b.String()
+}
+
+// SendText posts HTML text, optionally as a reply, and returns the message id.
+func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (int64, error) {
+	params := map[string]any{"chat_id": t.ChatID, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
+	if replyTo != 0 {
+		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
+	}
+	var res struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := t.Call(ctx, "sendMessage", params, &res); err != nil {
+		return 0, err
+	}
+	return res.MessageID, nil
+}
+
+func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
+	id, err := t.SendText(ctx, t.Text(m, t.ReplyHint), 0)
+	if err != nil {
+		return Sent{}, err
+	}
+	return Sent{ID: strconv.FormatInt(id, 10)}, nil
+}
+
+// Discord posts to a channel webhook.
+type Discord struct{ URL string }
+
+func (d *Discord) Name() string { return "discord" }
+
+func (d *Discord) Send(ctx context.Context, m Message) (Sent, error) {
+	var b strings.Builder
+	b.WriteString("**" + m.Headline() + "**")
+	if det := m.Detail(); det != "" {
+		b.WriteString("\n" + truncate(det, 300))
+	}
+	if m.Screen != "" {
+		b.WriteString("\n```\n" + fence(keepTail(m.Screen, 1500)) + "\n```")
+	}
+	body := map[string]any{"content": truncate(b.String(), 2000), "username": "herdr", "allowed_mentions": map[string]any{"parse": []string{}}}
+	_, err := post(ctx, d.URL, jsonBody(body), nil)
+	return Sent{}, err
+}
+
+// Slack posts to an incoming webhook.
+type Slack struct{ URL string }
+
+func (s *Slack) Name() string { return "slack" }
+
+func slackEscape(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
+func (s *Slack) Send(ctx context.Context, m Message) (Sent, error) {
+	text := "*" + slackEscape(m.Headline()) + "*"
+	if det := m.Detail(); det != "" {
+		text += "\n" + slackEscape(truncate(det, 300))
+	}
+	if m.Screen != "" {
+		text += "\n```" + slackEscape(fence(keepTail(m.Screen, 2500))) + "```"
+	}
+	_, err := post(ctx, s.URL, jsonBody(map[string]any{"text": text}), nil)
+	return Sent{}, err
+}
+
+// Ntfy publishes to an ntfy topic.
+type Ntfy struct {
+	Server string // https://ntfy.sh unless set
+	Topic  string
+	Token  string // access token for protected topics
+}
+
+func (n *Ntfy) Name() string { return "ntfy" }
+
+func (n *Ntfy) Send(ctx context.Context, m Message) (Sent, error) {
+	server := n.Server
+	if server == "" {
+		server = "https://ntfy.sh"
+	}
+	body := m.Detail()
+	if m.Screen != "" {
+		if body != "" {
+			body += "\n\n"
+		}
+		body += keepTail(m.Screen, 2000)
+	}
+	if body == "" {
+		body = m.Headline()
+	}
+	h := http.Header{}
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Title", m.Headline())
+	switch m.Event {
+	case "blocked":
+		h.Set("Priority", "high")
+	case "error":
+		h.Set("Priority", "high")
+	}
+	if n.Token != "" {
+		h.Set("Authorization", "Bearer "+n.Token)
+	}
+	_, err := post(ctx, strings.TrimRight(server, "/")+"/"+n.Topic, []byte(body), h)
+	return Sent{}, err
+}
+
+// Bark pushes to an iPhone through a Bark server.
+type Bark struct {
+	Server    string // https://api.day.app unless set
+	DeviceKey string
+}
+
+func (b *Bark) Name() string { return "bark" }
+
+func (b *Bark) Send(ctx context.Context, m Message) (Sent, error) {
+	server := b.Server
+	if server == "" {
+		server = "https://api.day.app"
+	}
+	body := m.Detail()
+	if m.Screen != "" {
+		if body != "" {
+			body += "\n"
+		}
+		body += keepTail(m.Screen, 1000)
+	}
+	level := "active"
+	if m.Event == "blocked" || m.Event == "error" {
+		level = "timeSensitive"
+	}
+	params := map[string]any{"device_key": b.DeviceKey, "title": m.Headline(), "body": body, "group": "herdr", "level": level}
+	_, err := post(ctx, strings.TrimRight(server, "/")+"/push", jsonBody(params), nil)
+	return Sent{}, err
+}
+
+// Webhook posts the message as JSON to any URL, signed when a secret is set.
+type Webhook struct {
+	URL     string
+	Headers map[string]string
+	Secret  string // HMAC-SHA256 key; the hex digest goes in X-Herdr-Push-Signature
+}
+
+func (w *Webhook) Name() string { return "webhook" }
+
+func (w *Webhook) Send(ctx context.Context, m Message) (Sent, error) {
+	payload := map[string]any{"headline": m.Headline(), "detail": m.Detail()}
+	raw, _ := json.Marshal(m)
+	_ = json.Unmarshal(raw, &payload)
+	body := jsonBody(payload)
+	h := http.Header{}
+	for k, v := range w.Headers {
+		h.Set(k, v)
+	}
+	if w.Secret != "" {
+		mac := hmac.New(sha256.New, []byte(w.Secret))
+		mac.Write(body)
+		h.Set("X-Herdr-Push-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
+	_, err := post(ctx, w.URL, body, h)
+	return Sent{}, err
+}

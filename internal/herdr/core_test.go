@@ -1,0 +1,94 @@
+package herdr
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// The shape of `hc events --json` (hc 0.1.22): a snapshot line, then events.
+const coreStream = `{"channel":null,"seq":10,"terminals":[{"address":"t1","title":"Claude Code","state":"live","labels":{"where":"api / 1"},"status":{"app":"claude-code","state":"working","msg":"Writing main.go"}},{"address":"t2","title":"","state":"live","labels":{"where":"web / 2"},"status":null}]}
+{"jsonrpc":"2.0","method":"event","params":{"seq":11,"terminal":"t1","type":"status","data":{"records":{},"reported":true,"status":{"app":"claude-code","state":"blocked","kind":"permission","msg":"Run rm -rf build?"}}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":12,"terminal":"t1","type":"title","data":{"title":"Fix the build"}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":13,"terminal":"t1","type":"status","data":{"status":{"app":"claude-code","state":"done"}}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":14,"type":"heartbeat"}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":15,"terminal":"t3","type":"created","data":{"address":"t3","title":"","state":"live","labels":{"where":"api / 2"},"status":null}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":16,"terminal":"t3","type":"labels","data":{"labels":{"where":"api / 3"}}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":17,"terminal":"t3","type":"status","data":{"status":{"app":"pi","state":"working"}}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":18,"terminal":"t1","type":"status","data":{"status":null}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":19,"terminal":"t1","type":"finished","data":{"reason":"exited","exit_code":0}}}
+`
+
+type seen struct {
+	a       Agent
+	initial bool
+}
+
+func TestCoreFollowsTheEventStream(t *testing.T) {
+	var got []seen
+	c := &Core{}
+	err := c.follow(strings.NewReader(coreStream), func(a Agent, initial bool) { got = append(got, seen{a, initial}) })
+	if err == nil || !strings.Contains(err.Error(), "stream ended") {
+		t.Fatalf("follow = %v, want the end of the stream reported", err)
+	}
+	want := []struct {
+		addr, state, where, title, kind string
+		initial                         bool
+	}{
+		{"t1", "working", "api / 1", "Claude Code", "", true},
+		{"t2", "", "web / 2", "", "", true},
+		{"t1", "blocked", "api / 1", "Claude Code", "permission", false},
+		{"t1", "done", "api / 1", "Fix the build", "", false},
+		{"t3", "", "api / 2", "", "", true},
+		{"t3", "working", "api / 3", "", "", false},
+		{"t1", "", "api / 1", "Fix the build", "", false},
+		{"t1", "", "api / 1", "Fix the build", "", false}, // finished
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d observations, want %d: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.a.Address != w.addr || g.a.State != w.state || g.a.Where != w.where || g.a.Title != w.title || g.a.Kind != w.kind || g.initial != w.initial || g.a.Source != "core" {
+			t.Errorf("observation %d = %+v (initial %v), want %+v", i, g.a, g.initial, w)
+		}
+	}
+	if got[2].a.Msg != "Run rm -rf build?" || got[2].a.App != "claude-code" {
+		t.Errorf("blocked observation lost the message or app: %+v", got[2].a)
+	}
+}
+
+func TestCoreResyncsAfterMissedEvents(t *testing.T) {
+	stream := `{"terminals":[]}
+{"jsonrpc":"2.0","method":"event","params":{"seq":5,"type":"missed","data":{}}}
+`
+	err := (&Core{}).follow(strings.NewReader(stream), func(Agent, bool) {})
+	if !errors.Is(err, errResync) {
+		t.Fatalf("follow = %v, want a resync", err)
+	}
+}
+
+func TestTailKeepsTheLastNonBlankLines(t *testing.T) {
+	screen := "one\ntwo  \n\nthree\n\n\n   \n"
+	if got := Tail(screen, 3); got != "two\n\nthree" {
+		t.Errorf("Tail = %q", got)
+	}
+	if got := Tail("a\r\nb", 5); got != "a\nb" {
+		t.Errorf("Tail with CRLF = %q", got)
+	}
+}
+
+func TestCoreTypesAsAPersonNotAsTheTerminalItRunsIn(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", "t2")
+	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/x")
+	t.Setenv("HC_SCOPE", "keep-me")
+	cmd := (&Core{}).asPerson(context.Background(), "send", "t7", "1")
+	env := strings.Join(cmd.Env, "\n")
+	if strings.Contains(env, "HC_TERMINAL_ID=") || strings.Contains(env, "HC_TERMINAL_SOCKET=") {
+		t.Errorf("hc would tag the reply with its sender: %s", env)
+	}
+	if !strings.Contains(env, "HC_SCOPE=keep-me") {
+		t.Error("other hc settings must be kept")
+	}
+}

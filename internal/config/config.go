@@ -1,0 +1,269 @@
+// Package config loads herdr-push's TOML configuration.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/yatping/herdr-push/internal/notify"
+)
+
+// Config is the whole file.
+type Config struct {
+	// On lists the events that notify: blocked, done, error.
+	On []string `toml:"on"`
+	// Source picks the herdr runtime: auto (every one that is running),
+	// core (the herdr app) or tui.
+	Source string `toml:"source"`
+	// ScreenLines is how many lines of the agent's screen a notification
+	// shows; 0 shows none.
+	ScreenLines *int `toml:"screen_lines"`
+	// Cooldown is the shortest time, in seconds, between two notifications of
+	// the same event for the same agent.
+	Cooldown *int `toml:"cooldown"`
+	// HC is the hc binary for herdr-core; Socket the herdr TUI socket.
+	HC     string `toml:"hc"`
+	Socket string `toml:"socket"`
+
+	Notify []Notify `toml:"notify"`
+}
+
+// Notify is one [[notify]] table.
+type Notify struct {
+	Type string   `toml:"type"` // telegram, discord, slack, ntfy, bark, webhook
+	On   []string `toml:"on"`   // overrides the top-level on for this service
+
+	// telegram
+	Token  string `toml:"token"`
+	ChatID string `toml:"chat_id"`
+	Reply  bool   `toml:"reply"` // answer agents by replying to a notification
+
+	// discord, slack, webhook
+	URL     string            `toml:"url"`
+	Headers map[string]string `toml:"headers"`
+	Secret  string            `toml:"secret"`
+
+	// ntfy, bark
+	Server    string `toml:"server"`
+	Topic     string `toml:"topic"`
+	DeviceKey string `toml:"device_key"`
+}
+
+// DefaultPath is ~/.config/herdr-push/config.toml, or under XDG_CONFIG_HOME.
+func DefaultPath() string {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "herdr-push", "config.toml")
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expand replaces ${NAME} with the environment variable, so secrets can stay
+// out of the file.
+func expand(s string) (string, error) {
+	var missing []string
+	out := envRef.ReplaceAllStringFunc(s, func(ref string) string {
+		name := envRef.FindStringSubmatch(ref)[1]
+		v, ok := os.LookupEnv(name)
+		if !ok {
+			missing = append(missing, name)
+		}
+		return v
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("environment variable %s is not set", strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+// Load reads and checks a config file.
+func Load(path string) (*Config, error) {
+	var c Config
+	md, err := toml.DecodeFile(path, &c)
+	if err != nil {
+		return nil, err
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return nil, fmt.Errorf("%s: unknown keys: %s", path, strings.Join(keys, ", "))
+	}
+	if err := c.check(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &c, nil
+}
+
+var events = map[string]bool{"blocked": true, "done": true, "error": true}
+
+func checkOn(on []string) error {
+	for _, e := range on {
+		if !events[e] {
+			return fmt.Errorf("on: unknown event %q (use blocked, done, error)", e)
+		}
+	}
+	return nil
+}
+
+func (c *Config) check() error {
+	if c.On == nil {
+		c.On = []string{"blocked", "done", "error"}
+	}
+	if err := checkOn(c.On); err != nil {
+		return err
+	}
+	switch c.Source {
+	case "":
+		c.Source = "auto"
+	case "auto", "core", "tui":
+	default:
+		return fmt.Errorf("source: %q is not auto, core or tui", c.Source)
+	}
+	if c.ScreenLines == nil {
+		n := 8
+		c.ScreenLines = &n
+	}
+	if c.Cooldown == nil {
+		n := 10
+		c.Cooldown = &n
+	}
+	if len(c.Notify) == 0 {
+		return errors.New("no [[notify]] service configured")
+	}
+	replies := 0
+	for i := range c.Notify {
+		n := &c.Notify[i]
+		for _, f := range []*string{&n.Token, &n.ChatID, &n.URL, &n.Secret, &n.Server, &n.Topic, &n.DeviceKey} {
+			v, err := expand(*f)
+			if err != nil {
+				return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+			}
+			*f = v
+		}
+		for k, v := range n.Headers {
+			ev, err := expand(v)
+			if err != nil {
+				return fmt.Errorf("notify %d (%s): header %s: %w", i+1, n.Type, k, err)
+			}
+			n.Headers[k] = ev
+		}
+		if err := checkOn(n.On); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
+		need := map[string][]string{
+			"telegram": {"token", "chat_id"}, "discord": {"url"}, "slack": {"url"},
+			"webhook": {"url"}, "ntfy": {"topic"}, "bark": {"device_key"},
+		}[n.Type]
+		if need == nil {
+			return fmt.Errorf("notify %d: unknown type %q (use telegram, discord, slack, ntfy, bark, webhook)", i+1, n.Type)
+		}
+		values := map[string]string{"token": n.Token, "chat_id": n.ChatID, "url": n.URL, "topic": n.Topic, "device_key": n.DeviceKey}
+		for _, k := range need {
+			if values[k] == "" {
+				return fmt.Errorf("notify %d (%s): %s is required", i+1, n.Type, k)
+			}
+		}
+		if n.Reply {
+			if n.Type != "telegram" {
+				return fmt.Errorf("notify %d (%s): reply is only supported for telegram", i+1, n.Type)
+			}
+			replies++
+		}
+	}
+	if replies > 1 {
+		return errors.New("reply = true can be set on one telegram service only")
+	}
+	return nil
+}
+
+// Notifier builds the notifier for one [[notify]] table.
+func (n Notify) Notifier() notify.Notifier {
+	switch n.Type {
+	case "telegram":
+		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply}
+	case "discord":
+		return &notify.Discord{URL: n.URL}
+	case "slack":
+		return &notify.Slack{URL: n.URL}
+	case "ntfy":
+		return &notify.Ntfy{Server: n.Server, Topic: n.Topic, Token: n.Token}
+	case "bark":
+		return &notify.Bark{Server: n.Server, DeviceKey: n.DeviceKey}
+	default:
+		return &notify.Webhook{URL: n.URL, Headers: n.Headers, Secret: n.Secret}
+	}
+}
+
+// Wants reports whether this service takes the event.
+func (n Notify) Wants(event string, global []string) bool {
+	on := n.On
+	if on == nil {
+		on = global
+	}
+	for _, e := range on {
+		if e == event {
+			return true
+		}
+	}
+	return event == "test"
+}
+
+// Sample is the file `herdr-push init` writes.
+const Sample = `# herdr-push: notifications from herdr agents.
+# Secrets can come from the environment: token = "${TELEGRAM_BOT_TOKEN}".
+
+# Which changes notify: blocked (waiting for you), done (finished a turn), error.
+on = ["blocked", "done", "error"]
+
+# Which herdr to follow: auto (every one that is running), core (the herdr app)
+# or tui (the herdr TUI).
+source = "auto"
+
+# Lines of the agent's screen to include, so you can see what it asks. 0 = none.
+# The screen can contain code and secrets: keep it low for services you share.
+screen_lines = 8
+
+# Uncomment the services you use. Several can be on at once.
+
+# [[notify]]
+# type = "telegram"
+# token = "${TELEGRAM_BOT_TOKEN}"   # from @BotFather
+# chat_id = "123456789"             # your chat with the bot; see the README
+# reply = false                     # true: reply to a notification to answer that agent
+
+# [[notify]]
+# type = "discord"
+# url = "${DISCORD_WEBHOOK_URL}"    # channel settings > Integrations > Webhooks
+
+# [[notify]]
+# type = "slack"
+# url = "${SLACK_WEBHOOK_URL}"      # an incoming webhook
+
+# [[notify]]
+# type = "ntfy"
+# topic = "herdr-change-me-to-something-random"
+# # server = "https://ntfy.sh"     # or your own ntfy server
+# # token = "${NTFY_TOKEN}"        # for protected topics
+
+# [[notify]]
+# type = "bark"
+# device_key = "${BARK_DEVICE_KEY}"
+# # server = "https://api.day.app"
+
+# [[notify]]
+# type = "webhook"
+# url = "https://example.com/herdr"
+# secret = "${WEBHOOK_SECRET}"     # signs the body: X-Herdr-Push-Signature: sha256=<hex>
+# on = ["blocked"]                 # any service can narrow the events it gets
+`
