@@ -51,6 +51,7 @@ type Watcher struct {
 	Targets     []Target
 	ScreenLines int
 	Cooldown    time.Duration
+	MinWorking  time.Duration // a done turn shorter than this stays quiet
 	OnSent      SentFunc
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
@@ -59,7 +60,10 @@ type Watcher struct {
 	state map[string]string    // agent key -> last state
 	last  map[string]time.Time // agent key + event -> last notification
 	seen  map[string]herdr.Agent
+	turn  map[string]time.Time // agent key -> when its current turn started
 }
+
+func busy(state string) bool { return state == "working" || state == "blocked" }
 
 func (w *Watcher) logf(format string, args ...any) {
 	if w.Logf != nil {
@@ -102,12 +106,19 @@ func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state == nil {
-		w.state, w.last, w.seen = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}
+		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
 	}
 	key := a.Key()
 	prev, known := w.state[key]
 	w.state[key] = a.State
 	w.seen[key] = a
+	if !initial && busy(a.State) && !busy(prev) {
+		w.turn[key] = w.now() // a turn starts; one already running at start has no known start
+	}
+	started, timed := w.turn[key]
+	if !busy(a.State) {
+		delete(w.turn, key)
+	}
 	if initial || !known && a.State != "blocked" {
 		// A snapshot is not a change. An agent first seen mid-stream that is
 		// already blocked still waits for someone, so that one notifies.
@@ -116,6 +127,9 @@ func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 	ev := Event(prev, a.State)
 	if ev == "" {
 		return ""
+	}
+	if ev == "done" && timed && w.now().Sub(started) < w.MinWorking {
+		return "" // a quick turn: the person likely saw the answer come
 	}
 	if t, ok := w.last[key+" "+ev]; ok && w.now().Sub(t) < w.Cooldown {
 		return ""

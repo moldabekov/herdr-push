@@ -118,3 +118,29 @@ func TestNotifySendsToTheTargetsThatWantTheEvent(t *testing.T) {
 		t.Errorf("OnSent calls = %v", sent)
 	}
 }
+
+func TestQuickTurnsStayQuiet(t *testing.T) {
+	now := time.Unix(1000, 0)
+	w := &Watcher{MinWorking: 30 * time.Second, Now: func() time.Time { return now }}
+	w.Observe(agent("t1", "idle"), true)
+	w.Observe(agent("t1", "working"), false)
+	now = now.Add(5 * time.Second)
+	if ev := w.Observe(agent("t1", "idle"), false); ev != "" {
+		t.Fatalf("a 5 s turn notified %q", ev)
+	}
+	w.Observe(agent("t1", "working"), false)
+	now = now.Add(20 * time.Second)
+	if ev := w.Observe(agent("t1", "blocked"), false); ev != "blocked" {
+		t.Fatalf("blocked must always notify, got %q", ev)
+	}
+	now = now.Add(20 * time.Second) // 40 s since the turn began, waiting included
+	w.Observe(agent("t1", "working"), false)
+	if ev := w.Observe(agent("t1", "done"), false); ev != "done" {
+		t.Fatalf("a 40 s turn = %q", ev)
+	}
+	// A turn already running when herdr-push started has no known start: it notifies.
+	w.Observe(agent("t2", "working"), true)
+	if ev := w.Observe(agent("t2", "done"), false); ev != "done" {
+		t.Fatalf("a turn of unknown length = %q", ev)
+	}
+}

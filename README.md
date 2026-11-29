@@ -52,7 +52,7 @@ By default herdr-push follows every herdr it finds running (`source = "auto"`). 
 | `done` | an agent finishes a turn. herdr reports a turn finished in the pane you are looking at as `idle` instead of `done`, so `working → idle` counts too |
 | `error` | an agent reports an error |
 
-Only changes notify. Starting herdr-push does not replay what is already on screen, and the same event for the same agent is quiet for `cooldown` seconds (default 10). Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it asks. Set `screen_lines = 0` for services you share with others, because the screen can show code or secrets.
+Only changes notify. Starting herdr-push does not replay what is already on screen, and the same event for the same agent is quiet for `cooldown` seconds (default 10). A finished turn notifies only when the agent worked on it for at least `min_working` seconds (default 30, waiting for you included), so quick answers you watched come in stay quiet; `blocked` always notifies. Set `min_working = 0` to hear about every turn. Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it asks. Set `screen_lines = 0` for services you share with others, because the screen can show code or secrets.
 
 ## Services
 
@@ -132,7 +132,9 @@ headers = { Authorization = "Bearer ${HOOK_TOKEN}" }
 
 ## Reply from Telegram
 
-With `reply = true` on the Telegram service, you can reply to a notification to type into that agent and press Enter. When the agent is blocked on a dialog, the text answers it: `1`, `y`, or a sentence.
+With `reply = true` on the Telegram service, a **blocked** notification comes with buttons: one per numbered choice on the agent's screen (`1 · Yes`, `2 · No`, …), plus **Esc** and **Read**. A tap presses that key in the agent, the way you would at the keyboard, and the buttons go away. A choice only works while the agent still waits: tapped later, it does nothing, so it can't land in whatever the agent shows by then.
+
+You can also reply to any notification to type into that agent and press Enter: `1`, `y`, or a sentence.
 
 In a reply:
 

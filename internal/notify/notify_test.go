@@ -198,3 +198,64 @@ func TestALongPollIsNotCutShortByADefaultTimeout(t *testing.T) {
 		t.Fatal("a request without a deadline must time out")
 	}
 }
+
+func TestOptionsReadsTheLastNumberedList(t *testing.T) {
+	screen := `Earlier: 1. read the file 2. edit it
+╭──────────────────────────────────────────╮
+│ Bash command                             │
+│   rm -rf build                           │
+│ Do you want to proceed?                  │
+│ ❯ 1. Yes                                 │
+│   2. Yes, and don't ask again for rm     │
+│   3. No, and tell Claude what to do      │
+╰──────────────────────────────────────────╯`
+	got := Options(screen)
+	var labels []string
+	for _, o := range got {
+		labels = append(labels, o.Key+"="+o.Label)
+	}
+	want := "1=1 · Yes|2=2 · Yes, and don't ask again for rm|3=3 · No, and tell Claude what to do"
+	if strings.Join(labels, "|") != want {
+		t.Errorf("Options = %v", labels)
+	}
+	if got := Options("1. one\n3. three"); len(got) != 1 {
+		t.Errorf("a gap in the numbering must end the list: %v", got)
+	}
+	if got := Options("no menu here"); len(got) != 0 {
+		t.Errorf("Options = %v", got)
+	}
+}
+
+func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true}
+	m := blocked
+	m.Screen = "Allow?\n❯ 1. Yes\n  2. No"
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	done := m
+	done.Event = "done"
+	if _, err := tg.Send(context.Background(), done); err != nil {
+		t.Fatal(err)
+	}
+	var b struct {
+		ReplyMarkup struct {
+			Keyboard [][]Button `json:"inline_keyboard"`
+		} `json:"reply_markup"`
+	}
+	_ = json.Unmarshal((*got)[0].body, &b)
+	kb := b.ReplyMarkup.Keyboard
+	if len(kb) != 3 || kb[0][0].Data != "key:1" || kb[1][0].Text != "2 · No" || kb[2][0].Data != "key:esc" || kb[2][1].Data != "read" {
+		t.Errorf("keyboard = %+v", kb)
+	}
+	if strings.Contains(string((*got)[1].body), "inline_keyboard") {
+		t.Error("a done message must not get buttons")
+	}
+	// Without replies there is nothing to press.
+	tg.ReplyHint = false
+	_, _ = tg.Send(context.Background(), m)
+	if strings.Contains(string((*got)[2].body), "inline_keyboard") {
+		t.Error("buttons without replies on")
+	}
+}

@@ -159,6 +159,7 @@ func run(path string) error {
 		Backends:    bs,
 		ScreenLines: *c.ScreenLines,
 		Cooldown:    time.Duration(*c.Cooldown) * time.Second,
+		MinWorking:  time.Duration(*c.MinWorking) * time.Second,
 	}
 	var replies *reply.Telegram
 	for _, n := range c.Notify {

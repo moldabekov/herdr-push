@@ -49,6 +49,12 @@ type fakeBot struct {
 	mu      sync.Mutex
 	updates [][]map[string]any
 	said    []map[string]any
+	calls   []call
+}
+
+type call struct {
+	method string
+	params map[string]any
 }
 
 func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +63,7 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &params)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.calls = append(b.calls, call{r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], params})
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/getUpdates"):
 		var ups []map[string]any
@@ -73,6 +80,8 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/sendMessage"):
 		b.said = append(b.said, params)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 500 + len(b.said)}})
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	}
 }
 
@@ -165,5 +174,93 @@ func TestRememberForgetsTheOldest(t *testing.T) {
 	}
 	if _, ok := r.target(keepTargets + 4); !ok {
 		t.Error("the newest message was dropped")
+	}
+}
+
+func tap(id int64, chat int64, data string, note int64) map[string]any {
+	return map[string]any{"update_id": id, "callback_query": map[string]any{
+		"id": "cb" + string(rune('0'+id%10)), "data": data,
+		"message": map[string]any{"message_id": note, "chat": map[string]any{"id": chat}},
+	}}
+}
+
+func TestButtonsPressKeysOnlyWhileTheAgentWaits(t *testing.T) {
+	bot := &fakeBot{updates: [][]map[string]any{{
+		tap(20, 666, "key:1", 77), // another chat: ignored
+		tap(21, 123, "key:2", 77), // pressed while blocked
+		tap(22, 123, "key:x", 77), // not a key we offer
+	}}}
+	s := httptest.NewServer(bot)
+	defer s.Close()
+	backend := &fakeBackend{}
+	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: "blocked"}
+	var mu sync.Mutex
+	r := &Telegram{
+		Bot: &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Lookup: func(string) (herdr.Backend, herdr.Agent, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return backend, agent, true
+		},
+		Agents: func() []herdr.Agent { return nil },
+		Logf:   func(string, ...any) {},
+	}
+	r.Remember(77, agent.Key())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+
+	waitFor := func(what string, ok func() bool) {
+		for !ok() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s", what)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	answers := func() []string {
+		bot.mu.Lock()
+		defer bot.mu.Unlock()
+		var out []string
+		for _, p := range bot.calls {
+			if p.method == "answerCallbackQuery" {
+				out = append(out, p.params["text"].(string))
+			}
+		}
+		return out
+	}
+	waitFor("two answers", func() bool { return len(answers()) >= 2 })
+	if a := answers(); a[0] != "Pressed 2" || a[1] != "Unknown button." {
+		t.Errorf("answers = %v", a)
+	}
+
+	// The agent moves on; an old button must not type into its new screen.
+	mu.Lock()
+	agent.State = "working"
+	mu.Unlock()
+	bot.mu.Lock()
+	bot.updates = append(bot.updates, []map[string]any{tap(23, 123, "key:1", 77)})
+	bot.mu.Unlock()
+	waitFor("the stale tap", func() bool { return len(answers()) >= 3 })
+	cancel()
+	if a := answers(); a[2] != "It isn't waiting for an answer any more." {
+		t.Errorf("stale answer = %q", a[2])
+	}
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if strings.Join(backend.keys, "|") != "t7: 2" {
+		t.Errorf("keys = %v", backend.keys)
+	}
+	bot.mu.Lock()
+	defer bot.mu.Unlock()
+	edits := 0
+	for _, p := range bot.calls {
+		if p.method == "editMessageReplyMarkup" {
+			edits++
+		}
+	}
+	if edits != 2 {
+		t.Errorf("buttons removed %d times, want after the press and after the stale tap", edits)
 	}
 }

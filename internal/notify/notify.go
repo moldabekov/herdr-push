@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -229,9 +230,23 @@ func (t *Telegram) Text(m Message, reply bool) string {
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
 func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (int64, error) {
+	return t.SendWithButtons(ctx, text, replyTo, nil)
+}
+
+// Button is one inline keyboard button. Data comes back in a callback query.
+type Button struct {
+	Text string `json:"text"`
+	Data string `json:"callback_data"`
+}
+
+// SendWithButtons posts HTML text with rows of inline buttons.
+func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int64, rows [][]Button) (int64, error) {
 	params := map[string]any{"chat_id": t.ChatID, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
 	if replyTo != 0 {
 		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
+	}
+	if len(rows) > 0 {
+		params["reply_markup"] = map[string]any{"inline_keyboard": rows}
 	}
 	var res struct {
 		MessageID int64 `json:"message_id"`
@@ -242,8 +257,54 @@ func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (in
 	return res.MessageID, nil
 }
 
+// Buttons for a blocked agent: one per numbered option on its screen (or 1
+// and 2 when none can be read), then Esc and Read. A tap presses that key.
+func Buttons(m Message) [][]Button {
+	opts := Options(m.Screen)
+	if len(opts) == 0 {
+		opts = []Option{{Key: "1", Label: "1"}, {Key: "2", Label: "2"}}
+	}
+	var rows [][]Button
+	for _, o := range opts {
+		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key}})
+	}
+	return append(rows, []Button{{Text: "⎋ Esc", Data: "key:esc"}, {Text: "📄 Read", Data: "read"}})
+}
+
+// Option is one numbered choice an agent offers, such as "1. Yes".
+type Option struct {
+	Key   string // the digit to press
+	Label string // "1 · Yes"
+}
+
+var optionLine = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→*]\s*)?([1-9])[.)]\s+(.+?)[\s│|]*$`)
+
+// Options finds the numbered choices at the bottom of a screen: the last run
+// of lines numbered 1, 2, 3... in order, at most 9.
+func Options(screen string) []Option {
+	var opts []Option
+	for _, line := range strings.Split(screen, "\n") {
+		m := optionLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		n := m[1]
+		if n == "1" {
+			opts = opts[:0] // a new list starts; keep only the last one
+		} else if len(opts) == 0 || opts[len(opts)-1].Key != string(rune('0'+len(opts))) || n != string(rune('1'+len(opts))) {
+			continue // not the next number of the current list
+		}
+		opts = append(opts, Option{Key: n, Label: n + " · " + strings.TrimSpace(m[2])})
+	}
+	return opts
+}
+
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
-	id, err := t.SendText(ctx, t.Text(m, t.ReplyHint), 0)
+	var rows [][]Button
+	if t.ReplyHint && m.Event == "blocked" {
+		rows = Buttons(m)
+	}
+	id, err := t.SendWithButtons(ctx, t.Text(m, t.ReplyHint), 0, rows)
 	if err != nil {
 		return Sent{}, err
 	}

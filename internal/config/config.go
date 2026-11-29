@@ -27,6 +27,9 @@ type Config struct {
 	// Cooldown is the shortest time, in seconds, between two notifications of
 	// the same event for the same agent.
 	Cooldown *int `toml:"cooldown"`
+	// MinWorking is how long, in seconds, an agent must have worked on a turn
+	// for its end to notify, so quick answers stay quiet. 0 notifies every turn.
+	MinWorking *int `toml:"min_working"`
 	// HC is the hc binary for herdr-core; Socket the herdr TUI socket.
 	HC     string `toml:"hc"`
 	Socket string `toml:"socket"`
@@ -138,6 +141,13 @@ func (c *Config) check() error {
 		n := 10
 		c.Cooldown = &n
 	}
+	if c.MinWorking == nil {
+		n := 30
+		c.MinWorking = &n
+	}
+	if *c.MinWorking < 0 || *c.Cooldown < 0 || *c.ScreenLines < 0 {
+		return errors.New("min_working, cooldown and screen_lines cannot be negative")
+	}
 	if len(c.Notify) == 0 {
 		return errors.New("no [[notify]] service configured")
 	}
@@ -229,6 +239,10 @@ on = ["blocked", "done", "error"]
 # Which herdr to follow: auto (every one that is running), core (the herdr app)
 # or tui (the herdr TUI).
 source = "auto"
+
+# A finished turn notifies only when the agent worked on it for at least this
+# many seconds, so quick answers stay quiet. 0 = every turn. blocked always notifies.
+min_working = 30
 
 # Lines of the agent's screen to include, so you can see what it asks. 0 = none.
 # The screen can contain code and secrets: keep it low for services you share.

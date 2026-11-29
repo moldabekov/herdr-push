@@ -57,8 +57,16 @@ func (t *Telegram) target(messageID int64) (string, bool) {
 }
 
 type update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *message `json:"message"`
+	UpdateID      int64     `json:"update_id"`
+	Message       *message  `json:"message"`
+	CallbackQuery *callback `json:"callback_query"`
+}
+
+// callback is a tap on a notification's button.
+type callback struct {
+	ID      string   `json:"id"`
+	Data    string   `json:"data"`
+	Message *message `json:"message"`
 }
 
 type message struct {
@@ -89,7 +97,7 @@ func (t *Telegram) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		var ups []update
 		pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
-		err := t.Bot.Call(pctx, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message"}}, &ups)
+		err := t.Bot.Call(pctx, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}, &ups)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -112,6 +120,9 @@ func (t *Telegram) Run(ctx context.Context) {
 			if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
 				t.handle(ctx, u.Message)
 			}
+			if c := u.CallbackQuery; c != nil && c.Message != nil && strconv.FormatInt(c.Message.Chat.ID, 10) == t.Bot.ChatID {
+				t.tap(ctx, c)
+			}
 		}
 	}
 }
@@ -131,6 +142,71 @@ In a reply:
 /read — show its screen now
 Anywhere:
 /agents — list agents and their state`
+
+// answerTap closes the spinner on the tapped button, with a short toast.
+func (t *Telegram) answerTap(ctx context.Context, c *callback, text string) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := t.Bot.Call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": c.ID, "text": text}, nil); err != nil {
+		t.logf("telegram replies: %v", err)
+	}
+}
+
+// dropButtons removes a notification's buttons once it has been answered.
+func (t *Telegram) dropButtons(ctx context.Context, messageID int64) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	params := map[string]any{"chat_id": t.Bot.ChatID, "message_id": messageID, "reply_markup": map[string]any{"inline_keyboard": [][]any{}}}
+	if err := t.Bot.Call(ctx, "editMessageReplyMarkup", params, nil); err != nil {
+		t.logf("telegram replies: %v", err)
+	}
+}
+
+// tap acts on a button press from the configured chat.
+func (t *Telegram) tap(ctx context.Context, c *callback) {
+	note := c.Message.MessageID
+	key, ok := t.target(note)
+	if !ok {
+		t.answerTap(ctx, c, "I don't know which agent this was about any more.")
+		return
+	}
+	b, a, ok := t.Lookup(key)
+	if !ok {
+		t.answerTap(ctx, c, "That agent is gone.")
+		t.dropButtons(ctx, note)
+		return
+	}
+	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	switch {
+	case c.Data == "read":
+		t.answerTap(ctx, c, "")
+		t.handle(ctx, &message{MessageID: note, Text: "/read", ReplyToMessage: &message{MessageID: note}})
+	case strings.HasPrefix(c.Data, "key:"):
+		k := strings.TrimPrefix(c.Data, "key:")
+		if k != "esc" && (len(k) != 1 || k[0] < '1' || k[0] > '9') {
+			t.answerTap(ctx, c, "Unknown button.")
+			return
+		}
+		// A choice only means something while the agent still asks. Pressed
+		// later, the digit would land in whatever it shows now.
+		if a.State != "blocked" {
+			t.answerTap(ctx, c, "It isn't waiting for an answer any more.")
+			t.dropButtons(ctx, note)
+			return
+		}
+		if err := b.Keys(actx, a.Address, []string{k}); err != nil {
+			t.answerTap(ctx, c, "Couldn't press it: "+err.Error())
+			return
+		}
+		t.answerTap(ctx, c, "Pressed "+k)
+		t.dropButtons(ctx, note)
+		t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(k)+" in "+html.EscapeString(label(a)))
+		t.logf("telegram: button %s -> %s", k, a.Key())
+	default:
+		t.answerTap(ctx, c, "Unknown button.")
+	}
+}
 
 // handle acts on one message from the configured chat.
 func (t *Telegram) handle(ctx context.Context, m *message) {
