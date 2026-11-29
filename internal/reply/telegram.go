@@ -117,6 +117,8 @@ func (t *Telegram) Run(ctx context.Context) {
 }
 
 func (t *Telegram) say(ctx context.Context, replyTo int64, text string) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	if _, err := t.Bot.SendText(ctx, text, replyTo); err != nil {
 		t.logf("telegram replies: %v", err)
 	}

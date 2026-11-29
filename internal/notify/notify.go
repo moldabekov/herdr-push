@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -80,13 +82,30 @@ type Notifier interface {
 	Send(ctx context.Context, m Message) (Sent, error)
 }
 
-// Client is the HTTP client notifiers use.
-var Client = &http.Client{Timeout: 15 * time.Second}
+// Client is the HTTP client notifiers use. It has no timeout of its own:
+// each request takes its deadline from its context, because a Telegram long
+// poll waits far longer than a notification should.
+var Client = &http.Client{}
 
-func post(ctx context.Context, url string, body []byte, header http.Header) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+// DefaultTimeout bounds a request whose context has no deadline.
+var DefaultTimeout = 15 * time.Second
+
+// post sends body to target. Errors never contain target's path or query:
+// Telegram puts the bot token in the path, and Discord and Slack webhook URLs
+// are secrets themselves.
+func post(ctx context.Context, target string, body []byte, header http.Header) ([]byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer cancel()
+	}
+	host := "the service"
+	if u, err := url.Parse(target); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("bad URL for %s", host)
 	}
 	for k, vs := range header {
 		for _, v := range vs {
@@ -98,7 +117,11 @@ func post(ctx context.Context, url string, body []byte, header http.Header) ([]b
 	}
 	resp, err := Client.Do(req)
 	if err != nil {
-		return nil, err
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err // drop the URL that url.Error prints
+		}
+		return nil, fmt.Errorf("%s: %w", host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -166,6 +189,9 @@ func (t *Telegram) api() string {
 func (t *Telegram) Call(ctx context.Context, method string, params any, result any) error {
 	out, err := post(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil)
 	if err != nil {
+		if t.Token != "" && strings.Contains(err.Error(), t.Token) { // belt and braces
+			return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), t.Token, "<token>"))
+		}
 		return fmt.Errorf("telegram %s: %w", method, err)
 	}
 	var resp struct {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type captured struct {
@@ -163,3 +164,37 @@ func TestTruncationKeepsRunesWhole(t *testing.T) {
 }
 
 func utf8Valid(s string) bool { return strings.ToValidUTF8(s, "�") == s }
+
+func TestErrorsNeverShowTheSecretURL(t *testing.T) {
+	// Nothing listens on this port, so the request fails before any response.
+	tg := &Telegram{Token: "123456:SECRET-token", ChatID: "1", API: "http://127.0.0.1:1"}
+	_, err := tg.Send(context.Background(), blocked)
+	if err == nil || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "127.0.0.1:1") {
+		t.Errorf("telegram error = %v", err)
+	}
+	_, err = (&Discord{URL: "http://127.0.0.1:1/api/webhooks/1/SECRET"}).Send(context.Background(), blocked)
+	if err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("discord error = %v", err)
+	}
+}
+
+func TestALongPollIsNotCutShortByADefaultTimeout(t *testing.T) {
+	old := DefaultTimeout
+	DefaultTimeout = 50 * time.Millisecond
+	defer func() { DefaultTimeout = old }()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond) // like getUpdates waiting for a message
+		_, _ = io.WriteString(w, `{"ok":true,"result":[]}`)
+	}))
+	defer s.Close()
+	tg := &Telegram{Token: "x", API: s.URL}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := tg.Call(ctx, "getUpdates", map[string]any{"timeout": 50}, nil); err != nil {
+		t.Fatalf("a request with its own deadline was cut short: %v", err)
+	}
+	// Without a deadline the default still applies.
+	if err := tg.Call(context.Background(), "getUpdates", nil, nil); err == nil {
+		t.Fatal("a request without a deadline must time out")
+	}
+}
