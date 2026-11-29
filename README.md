@@ -27,6 +27,12 @@ go install github.com/yatping/herdr-push@latest
 
 This needs Go 1.26 or newer. herdr-push is one binary with no runtime dependencies.
 
+`go install` puts it in `$(go env GOPATH)/bin` (usually `~/go/bin`). If your shell says `command not found`, add that folder to your `PATH`, or link it next to `hc`:
+
+```sh
+ln -s ~/go/bin/herdr-push ~/.local/bin/herdr-push
+```
+
 ## Quick start
 
 ```sh
