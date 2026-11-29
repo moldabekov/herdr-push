@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -23,7 +24,18 @@ import (
 	"github.com/yatping/herdr-push/internal/watch"
 )
 
+// version is set by the release build; `go install` builds read it from the
+// module version instead.
 var version = "dev"
+
+func versionString() string {
+	if version == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			return bi.Main.Version
+		}
+	}
+	return version
+}
 
 const usage = `herdr-push: herdr agent notifications for Telegram, Discord, Slack, ntfy, Bark and webhooks
 
@@ -58,7 +70,7 @@ func main() {
 	case "watch":
 		err = run(*cfgPath)
 	case "version", "--version":
-		fmt.Println("herdr-push", version)
+		fmt.Println("herdr-push", versionString())
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:

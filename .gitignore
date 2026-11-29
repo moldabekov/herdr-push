@@ -1,4 +1,4 @@
-/herdr-push
-/dist/
-config.toml
 .env
+/dist/
+/herdr-push
+config.toml

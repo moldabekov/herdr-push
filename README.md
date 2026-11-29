@@ -21,11 +21,21 @@ The herdr mobile app shows a banner only while it is open, because iOS closes SS
 
 ## Install
 
+**Homebrew** (macOS, Linux):
+
+```sh
+brew install --cask yatping/tap/herdr-push
+```
+
+**Download** a binary for macOS, Linux or Windows from [Releases](https://github.com/yatping/herdr-push/releases), unpack it, and put `herdr-push` on your `PATH`.
+
+**Go** 1.26 or newer:
+
 ```sh
 go install github.com/yatping/herdr-push@latest
 ```
 
-This needs Go 1.26 or newer. herdr-push is one binary with no runtime dependencies.
+herdr-push is one binary with no runtime dependencies.
 
 `go install` puts it in `$(go env GOPATH)/bin` (usually `~/go/bin`). If your shell says `command not found`, add that folder to your `PATH`, or link it next to `hc`:
 
@@ -163,7 +173,7 @@ The link between a notification and its agent is kept in memory for the last 1,0
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>dev.herdr-push</string>
-  <key>ProgramArguments</key><array><string>/Users/YOU/go/bin/herdr-push</string></array>
+  <key>ProgramArguments</key><array><string>/opt/homebrew/bin/herdr-push</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>/Users/YOU/.local/bin:/usr/bin:/bin</string>
   </dict>
@@ -173,7 +183,7 @@ The link between a notification and its agent is kept in memory for the last 1,0
 </dict></plist>
 ```
 
-`PATH` must include the folder where `hc` lives (the herdr app installer puts it in `~/.local/bin`).
+Use the path `command -v herdr-push` prints. `PATH` must include the folder where `hc` lives (the herdr app installer puts it in `~/.local/bin`).
 
 **Linux (systemd user unit).** Save this as `~/.config/systemd/user/herdr-push.service`, then run `systemctl --user enable --now herdr-push`:
 
@@ -182,7 +192,7 @@ The link between a notification and its agent is kept in memory for the last 1,0
 Description=herdr-push
 
 [Service]
-ExecStart=%h/go/bin/herdr-push
+ExecStart=/home/linuxbrew/.linuxbrew/bin/herdr-push
 Environment=PATH=%h/.local/bin:/usr/bin:/bin
 Restart=always
 
