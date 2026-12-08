@@ -304,6 +304,8 @@ min_working = 30
 
 # Lines of the agent's screen to include, so you can see what it asks. 0 = none.
 # The screen can contain code and secrets: keep it low for services you share.
+# Only a Telegram chat with reply = true gets more of a prompt (30 lines at
+# least, unless this is 0), so that its choices can be shown as buttons.
 screen_lines = 8
 
 # Uncomment the services you use. Several can be on at once.

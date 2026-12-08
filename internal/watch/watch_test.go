@@ -359,10 +359,61 @@ func TestAScreenThatCannotBeReadIsLoggedAndLeftOut(t *testing.T) {
 	}
 }
 
-// The choices of a prompt must be on the excerpt, or a person answers
-// without having seen them. screen_lines sets how much of a finished turn is
-// sent; a prompt gets at least notify.MinPromptLines.
-func TestAPromptIsReadTallEnoughToShowItsChoices(t *testing.T) {
+// answerable is a notifier whose messages can be answered for some agents,
+// as the Telegram bot with replies on.
+type answerable struct {
+	fakeNotifier
+	addresses map[string]bool
+}
+
+func (a *answerable) Answers(address string) bool { return a.addresses[address] }
+
+func numbered(n int) string {
+	var lines []string
+	for i := 1; i <= n; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// screen_lines says how much of a screen may leave the machine, and people
+// set it low for services they share. Only a service that can answer a
+// prompt needs more: the choices must be on its message, or a person answers
+// without having seen them. So a prompt is read taller for that service
+// alone, and everything else gets screen_lines and no more.
+func TestOnlyAServiceThatCanAnswerGetsTheTallerScreenOfAPrompt(t *testing.T) {
+	bot := &answerable{fakeNotifier: fakeNotifier{name: "bot"}, addresses: map[string]bool{"t1": true}}
+	shared := &fakeNotifier{name: "shared"}
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets: []Target{
+			{Notifier: bot, Wants: func(string) bool { return true }},
+			{Notifier: shared, Wants: func(string) bool { return true }},
+		},
+		Logf: func(string, ...any) {},
+	}
+	b := &fakeBackend{screen: numbered(30)}
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	if len(b.read) != 1 || b.read[0] != 30 {
+		t.Fatalf("lines read = %v, want one read of 30", b.read)
+	}
+	if got := strings.Count(bot.got[0].Screen, "\n") + 1; got != 30 {
+		t.Errorf("the service that can answer got %d lines, want 30", got)
+	}
+	if got := shared.got[0].Screen; got != "line 26\nline 27\nline 28\nline 29\nline 30" {
+		t.Errorf("the shared service got %q, want the last 5 lines and no more", got)
+	}
+	// A finished turn is not a prompt, and an agent the bot does not answer
+	// for (another machine) has no choices to show.
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 2)
+	w.Notify(context.Background(), b, agent("prod/t9", "blocked"), "blocked", 1)
+	if len(b.read) != 3 || b.read[1] != 5 || b.read[2] != 5 {
+		t.Errorf("lines read = %v, want 5 for a finished turn and 5 for an agent nobody can answer", b.read)
+	}
+}
+
+// Without a service that can answer, no setting but screen_lines decides.
+func TestWithoutAServiceThatCanAnswerAPromptIsReadAsScreenLinesSays(t *testing.T) {
 	n := &fakeNotifier{name: "all"}
 	w := &Watcher{
 		ScreenLines: 5,
@@ -370,21 +421,21 @@ func TestAPromptIsReadTallEnoughToShowItsChoices(t *testing.T) {
 		Logf:        func(string, ...any) {},
 	}
 	b := &fakeBackend{screen: "x"}
-	w.Notify(context.Background(), b, agent("t1", "done"), "done", 1)
-	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 2)
-	if len(b.read) != 2 || b.read[0] != 5 || b.read[1] != 30 {
-		t.Errorf("lines read = %v, want 5 for done and 30 for blocked", b.read)
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	if len(b.read) != 1 || b.read[0] != 5 {
+		t.Errorf("lines read = %v, want exactly screen_lines = 5", b.read)
 	}
 	// screen_lines = 0 means no screen leaves the machine, prompt or not.
 	w.ScreenLines = 0
-	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 3)
-	if len(b.read) != 2 {
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 2)
+	if len(b.read) != 1 {
 		t.Errorf("a screen was read with screen_lines = 0: %v", b.read)
 	}
-	if got := n.got[2].Screen; got != "" {
+	if got := n.got[1].Screen; got != "" {
 		t.Errorf("a screen was sent with screen_lines = 0: %q", got)
 	}
 }
+
 func (f *fakeBackend) Send(context.Context, string, string, bool) error { return nil }
 func (f *fakeBackend) Keys(context.Context, string, []string) error     { return nil }
 

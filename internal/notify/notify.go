@@ -96,6 +96,13 @@ type Notifier interface {
 	Send(ctx context.Context, m Message) (Sent, error)
 }
 
+// Answerer is a Notifier whose messages can be answered: a reply to one can
+// act on the agent it is about. Telegram with replies on is one.
+type Answerer interface {
+	// Answers reports whether a reply may act on the agent at address.
+	Answers(address string) bool
+}
+
 // Client is the HTTP client notifiers use. It has no timeout of its own:
 // each request takes its deadline from its context, because a Telegram long
 // poll waits far longer than a notification should.
@@ -359,7 +366,8 @@ func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int
 }
 
 // MinPromptLines is how many lines of a screen that shows a prompt are read
-// at least: enough for the question and all its choices.
+// at least, for a service that can answer it: enough for the question and
+// all its choices.
 const MinPromptLines = 30
 
 // PromptLines is how many lines to read of a screen that shows a prompt, for

@@ -82,7 +82,7 @@ Only changes notify. Starting herdr-push does not replay what is already on scre
 
 Every prompt notifies, also the second one a few seconds after the first, and a new question from an agent that never stopped waiting. A repeated `done` or `error` for the same agent is quiet for `cooldown` seconds (default 10). A finished turn notifies only when the agent worked on it for at least `min_working` seconds (default 30, waiting for you included), so quick answers you watched come in stay quiet. Set `min_working = 0` to hear about every turn.
 
-Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it did. A `blocked` notification includes at least 30 lines, so the question and all its choices are on it. Set `screen_lines = 0` to send no screen at all, for example for services you share with others: the screen can show code or secrets.
+Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it did. Set `screen_lines = 0` to send no screen at all, for example for services you share with others: the screen can show code or secrets. One service gets more: a Telegram chat with `reply = true` gets at least 30 lines of a prompt it can answer, so the question and all its choices are on the message. Every other service gets `screen_lines` and no more.
 
 After the connection to herdr was interrupted, herdr-push compares the new state with what it knew and tells you what changed in between.
 

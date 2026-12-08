@@ -214,6 +214,41 @@ func (w *Watcher) event(a herdr.Agent, initial bool) string {
 	return ev
 }
 
+// answers reports whether a target's messages about an agent can be answered.
+func answers(t Target, address string) bool {
+	an, ok := t.Notifier.(notify.Answerer)
+	return ok && an.Answers(address)
+}
+
+// screens reads the agent's screen for an event. short is what screen_lines
+// allows, and goes to every service. tall is more of the same screen, for a
+// service that can answer a prompt: the choices must be on its message, or a
+// person answers without having seen them. More is read only when such a
+// service takes this event; otherwise tall is short.
+func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) (short, tall string) {
+	lines := w.ScreenLines
+	if lines <= 0 || b == nil {
+		return "", ""
+	}
+	want := lines
+	for _, t := range w.Targets {
+		if event == "blocked" && t.Wants(event) && answers(t, a.Address) {
+			want = notify.PromptLines(lines)
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	screen, err := b.Read(rctx, a.Address, want)
+	if err != nil {
+		w.logf("%s: could not read the screen of %s: %v", b.Name(), a.Key(), err)
+		return "", ""
+	}
+	if want == lines {
+		return screen, screen
+	}
+	return herdr.Tail(screen, lines), screen
+}
+
 // Notify builds the message for an event and sends it to every target that
 // wants it. rev is the agent's revision when the event was seen.
 func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string, rev uint64) {
@@ -221,23 +256,14 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 	}
-	lines := w.ScreenLines
-	if event == "blocked" {
-		lines = notify.PromptLines(lines) // the choices must be on it
-	}
-	if lines > 0 && b != nil {
-		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		screen, err := b.Read(rctx, a.Address, lines)
-		cancel()
-		if err != nil {
-			w.logf("%s: could not read the screen of %s: %v", b.Name(), a.Key(), err)
-		} else {
-			m.Screen = screen
-		}
-	}
+	short, tall := w.screens(ctx, b, a, event)
 	for _, t := range w.Targets {
 		if !t.Wants(event) {
 			continue
+		}
+		m.Screen = short
+		if event == "blocked" && answers(t, a.Address) {
+			m.Screen = tall
 		}
 		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		s, err := t.Notifier.Send(sctx, m)
