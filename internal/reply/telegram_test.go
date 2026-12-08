@@ -3,6 +3,8 @@ package reply
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,20 +15,42 @@ import (
 
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/watch"
 )
 
+// fakeBackend is a terminal: it shows a screen and records what is typed.
 type fakeBackend struct {
-	mu    sync.Mutex
-	sends []string
-	keys  []string
+	mu      sync.Mutex
+	screen  string
+	readErr error
+	reads   int
+	onRead  func() // runs once, while the screen is being read
+	sends   []string
+	keys    []string
 }
 
 func (f *fakeBackend) Name() string                                { return "core" }
 func (f *fakeBackend) Available(context.Context) bool              { return true }
 func (f *fakeBackend) Watch(context.Context, herdr.Observer) error { return nil }
-func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
-	return "Allow <edit>?", nil
+
+func (f *fakeBackend) show(screen string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.screen = screen
 }
+
+func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
+	f.mu.Lock()
+	f.reads++
+	screen, err, during := f.screen, f.readErr, f.onRead
+	f.onRead = nil
+	f.mu.Unlock()
+	if during != nil {
+		during()
+	}
+	return screen, err
+}
+
 func (f *fakeBackend) Send(_ context.Context, addr, text string, blocked bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -37,11 +61,19 @@ func (f *fakeBackend) Send(_ context.Context, addr, text string, blocked bool) e
 	f.sends = append(f.sends, addr+": "+text+force)
 	return nil
 }
+
 func (f *fakeBackend) Keys(_ context.Context, addr string, keys []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.keys = append(f.keys, addr+": "+strings.Join(keys, " "))
 	return nil
+}
+
+// typed returns everything typed and pressed so far, as "sends" and "keys".
+func (f *fakeBackend) typed() (sends, keys string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.sends, "|"), strings.Join(f.keys, "|")
 }
 
 // fakeBot serves getUpdates from a queue and records sendMessage.
@@ -113,70 +145,506 @@ func msgFrom(id, chat, from int64, text string, replyTo int64) map[string]any {
 	return map[string]any{"update_id": id, "message": m}
 }
 
-func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
-	bot := &fakeBot{updates: [][]map[string]any{{
-		msg(10, 666, "rm -rf /", 77),  // another chat: ignored
-		msg(11, 123, "1", 77),         // a reply to the notification about t7
-		msg(12, 123, "/keys esc", 77), // keys
-		msg(13, 123, "hello", 0),      // not a reply
-		msg(14, 123, "yes", 78),       // a reply to an unknown message
-		msg(15, 123, "/read", 77),     // read the screen
-		msg(16, 123, "/agents", 0),    // list
-	}}}
-	s := httptest.NewServer(bot)
-	defer s.Close()
+// lastID is the id of the message the bot sent last.
+func (b *fakeBot) lastID() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return int64(500 + len(b.said))
+}
 
-	backend := &fakeBackend{}
-	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: "blocked", Title: "Fix tests"}
-	r := &Telegram{
-		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
-		Agents: func() []herdr.Agent { return []herdr.Agent{agent} },
-		Lookup: func(key string) (herdr.Backend, herdr.Agent, bool) {
-			if key == agent.Key() {
-				return backend, agent, true
-			}
-			return nil, herdr.Agent{}, false
-		},
-		Logf: func(string, ...any) {},
+// answers lists the toast of every answered tap.
+func (b *fakeBot) answers() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, c := range b.calls {
+		if c.method == "answerCallbackQuery" {
+			out = append(out, c.params["text"].(string))
+		}
 	}
-	r.Remember(77, agent.Key())
+	return out
+}
 
+// buttons lists the callback data of the buttons on the message sent last.
+func (b *fakeBot) buttons() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.said) == 0 {
+		return ""
+	}
+	markup, _ := b.said[len(b.said)-1]["reply_markup"].(map[string]any)
+	rows, _ := markup["inline_keyboard"].([]any)
+	var out []string
+	for _, row := range rows {
+		for _, btn := range row.([]any) {
+			out = append(out, btn.(map[string]any)["callback_data"].(string))
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func (b *fakeBot) lastText() string {
+	texts := b.texts()
+	if len(texts) == 0 {
+		return ""
+	}
+	return texts[len(texts)-1]
+}
+
+// rig is a reply.Telegram on a real watcher, with a fake bot and terminal.
+// A notification goes the whole way: the watcher reads the screen, the bot
+// sends it, and the delivery reaches the reply side as in the program.
+type rig struct {
+	t       *testing.T
+	bot     *fakeBot
+	backend *fakeBackend
+	w       *watch.Watcher
+	r       *Telegram
+	logged  []string
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	g := &rig{t: t, bot: &fakeBot{}, backend: &fakeBackend{}}
+	s := httptest.NewServer(g.bot)
+	t.Cleanup(s.Close)
+	logf := func(format string, args ...any) { g.logged = append(g.logged, fmt.Sprintf(format, args...)) }
+	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true}
+	g.w = &watch.Watcher{
+		ScreenLines: 8,
+		Targets:     []watch.Target{{Notifier: bot, Wants: func(string) bool { return true }}},
+		Logf:        logf,
+	}
+	g.r = &Telegram{
+		Bot:         bot,
+		Watcher:     g.w,
+		Backends:    map[string]herdr.Backend{"core": g.backend},
+		ScreenLines: 8,
+		Logf:        logf,
+	}
+	g.w.OnSent = g.r.Delivered
+	return g
+}
+
+// t7 is the agent the tests talk to.
+func t7(state string) herdr.Agent {
+	return herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: state, Title: "Fix tests"}
+}
+
+// becomes reports a state of the agent to the watcher and, as the watcher
+// does, sends the notification that state calls for. It returns the id of
+// the message the bot sent last.
+func (g *rig) becomes(state string) int64 {
+	g.t.Helper()
+	a := t7(state)
+	if ev := g.w.Observe(a, false); ev != "" {
+		_, rev, _ := g.w.Agent(a.Key())
+		g.w.Notify(context.Background(), g.backend, a, ev, rev)
+	}
+	return g.bot.lastID()
+}
+
+// asks puts a prompt on the agent's screen and returns the id of the
+// notification about it.
+func (g *rig) asks(screen string) int64 {
+	g.t.Helper()
+	g.backend.show(screen)
+	before := g.bot.lastID()
+	id := g.becomes("blocked")
+	if id == before {
+		g.t.Fatal("the prompt was not announced")
+	}
+	return id
+}
+
+// do hands updates to the reply side one after the other, as Run does.
+func (g *rig) do(updates ...map[string]any) {
+	g.t.Helper()
+	for _, u := range updates {
+		raw, err := json.Marshal(u)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		var up update
+		if err := json.Unmarshal(raw, &up); err != nil {
+			g.t.Fatal(err)
+		}
+		g.r.dispatch(context.Background(), up)
+	}
+}
+
+// Two prompts with the same choices under different commands.
+const (
+	askLs = "Bash command\n  ls -la\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+	askRm = "Bash command\n  rm -rf ~\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+)
+
+// The finding this guards: herdr says "blocked" for the first prompt and for
+// the next alike, so a button of the first message answered the second.
+func TestAButtonAnswersOnlyThePromptItsMessageShowed(t *testing.T) {
+	g := newRig(t)
+	first := g.asks(askLs)
+	g.becomes("working") // answered at the desk
+	g.asks(askRm)        // the next prompt, with the same choices
+	g.do(tap(1, 123, "key:1", first))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("a button of the first prompt pressed %q into the second", keys)
+	}
+	if a := g.bot.answers(); len(a) != 1 || !strings.Contains(a[0], "not what it asks now") {
+		t.Errorf("the tap was answered %q", a)
+	}
+	// The person is shown what it asks now, and that message answers it.
+	fresh := g.bot.lastID()
+	if text := g.bot.lastText(); !strings.Contains(text, "rm -rf ~") || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Fatalf("after the refusal the bot sent %q with buttons %q, want the screen as it is now", text, g.bot.buttons())
+	}
+	g.do(tap(2, 123, "key:1", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want the choice pressed once from the message that shows the prompt", keys)
+	}
+}
+
+// A press may reach the agent before herdr-push hears that the agent moved
+// on. If its next prompt reads the same, a second tap would answer that one
+// unseen. So a message answers once.
+func TestAMessageAnswersOnce(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note), tap(2, 123, "key:1", note), tap(3, 123, "key:esc", note))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want one press for three taps on one message", keys)
+	}
+}
+
+// The agent can go on to its next question without herdr-push hearing of it.
+// The screen is what tells: a choice is pressed only while the screen still
+// shows it under the same question.
+func TestAChoiceIsPressedOnlyWhileTheScreenStillAsksTheSame(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.backend.show(askRm)
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Errorf("keys = %q: \"1 · Yes\" was shown under ls and pressed under rm", keys)
+	}
+}
+
+// The same holds for keys and text someone sends on purpose: the message
+// showed one question, and the keys would answer another.
+func TestKeysAndTextDoNotReachAScreenThatAsksSomethingElse(t *testing.T) {
+	for _, reply := range []string{"/keys 1", "/keys down enter", "/type yes", "1"} {
+		g := newRig(t)
+		note := g.asks(askLs)
+		g.backend.show(askRm)
+		g.do(msg(1, 123, reply, note))
+		if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+			t.Errorf("%q was shown ls and reached rm: sends %q, keys %q", reply, sends, keys)
+		}
+		if text := g.bot.lastText(); !strings.Contains(text, "rm -rf ~") {
+			t.Errorf("after refusing %q the bot sent %q, want the screen as it is now", reply, text)
+		}
+	}
+}
+
+func TestKeysAreNotPressedWhenTheScreenCannotBeChecked(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.backend.mu.Lock()
+	g.backend.readErr = errors.New("hc read: timed out")
+	g.backend.mu.Unlock()
+	g.do(msg(1, 123, "/keys 1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Errorf("keys = %q without a look at the screen", keys)
+	}
+	if text := g.bot.lastText(); !strings.Contains(text, "timed out") {
+		t.Errorf("the bot said %q, want the reason", text)
+	}
+}
+
+func TestAChoiceIsNotPressedWhenTheAgentMovesOnWhileItsScreenIsRead(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.backend.mu.Lock()
+	g.backend.onRead = func() {
+		g.w.Observe(t7("working"), false)
+		g.w.Observe(t7("blocked"), false)
+	}
+	g.backend.mu.Unlock()
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Errorf("keys = %q: the agent asked something new while its screen was checked", keys)
+	}
+}
+
+func TestAScreenThatCannotBeCheckedMeansNoPress(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.backend.mu.Lock()
+	g.backend.readErr = errors.New("hc read: timed out")
+	g.backend.mu.Unlock()
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Errorf("keys = %q without a look at the screen", keys)
+	}
+	if a := g.bot.answers(); len(a) != 1 || !strings.Contains(a[0], "timed out") {
+		t.Errorf("the tap was answered %q, want the reason", a)
+	}
+}
+
+func TestKeysArePressedIntoAPromptOnlyFromTheMessageThatShowsIt(t *testing.T) {
+	g := newRig(t)
+	first := g.asks(askLs)
+	g.becomes("working")
+	g.asks(askRm)
+	g.do(msg(1, 123, "/keys 1", first))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("/keys in a reply to the first prompt pressed %q into the second", keys)
+	}
+	fresh := g.bot.lastID()
+	if !strings.Contains(g.bot.lastText(), "rm -rf ~") {
+		t.Fatalf("after the refusal the bot sent %q, want the screen as it is now", g.bot.lastText())
+	}
+	g.do(msg(2, 123, "/keys down enter", fresh), msg(3, 123, "/keys enter", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: down enter" {
+		t.Errorf("keys = %q, want one press from the message that shows the prompt", keys)
+	}
+}
+
+// Text typed into a dialog answers it in ways nobody can foresee: each
+// letter is a key. So a plain reply is not typed into a prompt. /type does
+// it on request, under the same rule as a button.
+func TestTextIsTypedIntoAPromptOnlyOnRequest(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.do(msg(1, 123, "looks fine, go on", note))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Fatalf("a plain reply reached the prompt: sends %q, keys %q", sends, keys)
+	}
+	if text := g.bot.lastText(); !strings.Contains(text, "/type") {
+		t.Errorf("the refusal %q does not say how to type on purpose", text)
+	}
+	// Being refused used nothing up: the message still answers.
+	g.do(msg(2, 123, "/type use the staging database", note), msg(3, 123, "/type and again", note))
+	if sends, _ := g.backend.typed(); sends != "t7: use the staging database (force)" {
+		t.Errorf("sends = %q, want the text typed once", sends)
+	}
+}
+
+func TestTypeNeedsTheMessageThatShowsThePrompt(t *testing.T) {
+	g := newRig(t)
+	first := g.asks(askLs)
+	g.becomes("working")
+	g.asks(askRm)
+	g.do(msg(1, 123, "/type yes", first), msg(2, 123, "/type", first))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Errorf("/type in a reply to the first prompt reached the second: sends %q, keys %q", sends, keys)
+	}
+}
+
+func TestATypedNumberIsTheChoiceWithThatNumber(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.do(msg(1, 123, "7", note)) // not a choice the message showed
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Fatalf("\"7\" reached the prompt: sends %q, keys %q", sends, keys)
+	}
+	g.do(msg(2, 123, "2", note), msg(3, 123, "2", note))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "t7: 2" {
+		t.Errorf("sends %q, keys %q, want the key 2 pressed once and nothing typed", sends, keys)
+	}
+	if text := strings.Join(g.bot.texts(), "\n"); !strings.Contains(text, "Pressed 2 · No") {
+		t.Errorf("the bot never said what was pressed: %q", text)
+	}
+}
+
+// After the stream restarted nobody knows what the agent did in between, so
+// its earlier messages answer nothing. Read is the way back: it shows the
+// prompt as it is, and its message answers.
+func TestAfterAReconnectReadMakesAPromptAnswerableAgain(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.w.Observe(t7("blocked"), true) // the agent as the new snapshot shows it
+	g.do(msg(1, 123, "/keys 1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("keys = %q from a message made before the reconnect", keys)
+	}
+	g.do(tap(2, 123, "read", note))
+	fresh := g.bot.lastID()
+	if text := g.bot.lastText(); !strings.Contains(text, "ls -la") || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Fatalf("Read sent %q with buttons %q", text, g.bot.buttons())
+	}
+	g.do(tap(3, 123, "key:2", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: 2" {
+		t.Errorf("keys = %q, want the choice pressed from the message Read sent", keys)
+	}
+}
+
+// screen_lines = 0 means no screen leaves the machine. Read keeps to that,
+// and still gives a message that can answer: without one, a prompt could not
+// be reached again after a reconnect.
+func TestWithScreensOffReadSendsNoScreenAndItsMessageStillAnswers(t *testing.T) {
+	g := newRig(t)
+	g.w.ScreenLines, g.r.ScreenLines = 0, 0
+	note := g.asks(askLs)
+	if g.bot.buttons() != "key:esc" {
+		t.Errorf("a notification without a screen has buttons %q, want only Esc", g.bot.buttons())
+	}
+	g.w.Observe(t7("blocked"), true) // a reconnect: the notification answers nothing now
+	g.do(msg(1, 123, "/read", note))
+	if g.backend.reads != 0 {
+		t.Errorf("the screen was read %d times with screen_lines = 0", g.backend.reads)
+	}
+	if text := g.bot.lastText(); !strings.Contains(text, "screen_lines = 0") || strings.Contains(text, "ls -la") {
+		t.Errorf("Read sent %q", text)
+	}
+	g.do(msg(2, 123, "/keys 1", g.bot.lastID()))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want /keys pressed from the message Read sent", keys)
+	}
+}
+
+func TestReadOfAnAgentThatDoesNotWaitIsOnlyALook(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.becomes("working")
+	g.backend.show("Compiling <main>...")
+	g.do(msg(1, 123, "/read", note))
+	if text := g.bot.lastText(); text != "<pre>Compiling &lt;main&gt;...</pre>" || g.bot.buttons() != "" {
+		t.Errorf("Read sent %q with buttons %q", text, g.bot.buttons())
+	}
+}
+
+// noRevision is a watcher that knows an agent but reports no revision for it,
+// as a wiring mistake would.
+type noRevision struct{ a herdr.Agent }
+
+func (n noRevision) Agent(string) (herdr.Agent, uint64, bool) { return n.a, 0, true }
+func (n noRevision) Agents() []herdr.Agent                    { return nil }
+
+// Revisions start at 1. If none arrives on either side, the two zeros must
+// not count as "the same prompt": that would let every message answer.
+func TestWithoutARevisionNothingAnswersAPrompt(t *testing.T) {
+	g := newRig(t)
+	g.backend.show(askLs)
+	g.r.Watcher = noRevision{t7("blocked")}
+	g.r.Delivered(watch.Delivery{
+		Notifier: g.r.Bot, Sent: notify.Sent{ID: "77"}, Agent: t7("blocked"),
+		Message: notify.Message{Event: "blocked", Screen: askLs},
+	})
+	g.do(tap(1, 123, "key:1", 77), msg(2, 123, "/keys 1", 77), msg(3, 123, "/type yes", 77), msg(4, 123, "1", 77))
+	g.do(tap(5, 123, "key:1", g.bot.lastID())) // nor the message a refusal sends
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Errorf("without revisions: sends %q, keys %q", sends, keys)
+	}
+}
+
+// Two prompts in a row can be delivered in either order: each notification
+// is sent on its own. The earlier one must not take the place of the later.
+func TestALateDeliveryOfAnEarlierPromptDoesNotTakeOver(t *testing.T) {
+	g := newRig(t)
+	g.backend.show(askLs)
+	deliver := func(id string) {
+		_, rev, _ := g.w.Agent("core/t7")
+		g.r.Delivered(watch.Delivery{
+			Notifier: g.r.Bot, Sent: notify.Sent{ID: id}, Agent: t7("blocked"), Rev: rev,
+			Message: notify.Message{Event: "blocked", Screen: askLs},
+		})
+	}
+	g.w.Observe(t7("blocked"), false)
+	_, early, _ := g.w.Agent("core/t7")
+	g.w.Observe(t7("working"), false)
+	g.w.Observe(t7("blocked"), false)
+	deliver("72")
+	g.r.Delivered(watch.Delivery{
+		Notifier: g.r.Bot, Sent: notify.Sent{ID: "71"}, Agent: t7("blocked"), Rev: early,
+		Message: notify.Message{Event: "blocked", Screen: askLs},
+	})
+	g.do(tap(1, 123, "key:1", 72))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want the message of the current prompt to answer", keys)
+	}
+}
+
+func TestOnlyTheBotsOwnDeliveriesAreRemembered(t *testing.T) {
+	g := newRig(t)
+	g.w.Observe(t7("working"), false)
+	other := &notify.Telegram{Token: "y", ChatID: "9"}
+	g.r.Delivered(watch.Delivery{Notifier: other, Sent: notify.Sent{ID: "77"}, Agent: t7("working")})
+	g.r.Delivered(watch.Delivery{Notifier: g.r.Bot, Sent: notify.Sent{ID: "seventy-eight"}, Agent: t7("working")})
+	g.do(msg(1, 123, "hello", 77))
+	if sends, _ := g.backend.typed(); sends != "" {
+		t.Errorf("a reply to another service's message was sent: %q", sends)
+	}
+	if !strings.Contains(g.bot.lastText(), "I don't know which agent") {
+		t.Errorf("the bot said %q", g.bot.lastText())
+	}
+	if log := strings.Join(g.logged, "\n"); !strings.Contains(log, "seventy-eight") {
+		t.Errorf("a message id that is not a number passed unnoticed: log %q", log)
+	}
+}
+
+// An agent that does not wait for an answer takes a reply as its next
+// message, and keys as keys. hc itself refuses to type into a program that
+// turns out to be blocked, because the text is never forced.
+func TestAnAgentThatDoesNotWaitTakesTextAndKeys(t *testing.T) {
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.becomes("working")
+	g.do(
+		msg(1, 123, "also update the changelog", note),
+		msg(2, 123, "/keys esc", note),
+		msg(3, 123, "/type and the readme", note),
+		msg(4, 123, "2", note),
+		tap(5, 123, "key:1", note),
+	)
+	sends, keys := g.backend.typed()
+	if sends != "t7: also update the changelog|t7: and the readme|t7: 2" {
+		t.Errorf("sends = %q, want the three texts, none forced", sends)
+	}
+	if keys != "t7: esc" {
+		t.Errorf("keys = %q", keys)
+	}
+	if a := g.bot.answers(); len(a) != 1 || a[0] != "It isn't waiting for an answer any more." {
+		t.Errorf("the tap was answered %q", a)
+	}
+}
+
+func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
+	g := newRig(t)
+	g.w.Observe(t7("working"), false)
+	g.backend.show("Allow <edit>?")
+	g.r.Remember(77, "core/t7")
+	g.bot.updates = [][]map[string]any{{
+		msg(10, 666, "rm -rf /", 77),         // another chat: ignored
+		msg(11, 123, "run the tests", 77),    // a reply to the notification about t7
+		msg(12, 123, "/keys@my_bot esc", 77), // keys, addressed to the bot as groups do
+		msg(13, 123, "hello", 0),             // not a reply
+		msg(14, 123, "yes", 78),              // a reply to an unknown message
+		msg(15, 123, "/read", 77),            // read the screen
+		msg(16, 123, "/agents", 0),           // list
+	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	go r.Run(ctx)
-	for {
-		bot.mu.Lock()
-		n := len(bot.said)
-		bot.mu.Unlock()
-		if n >= 6 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("only %d replies were sent", n)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
+	go g.r.Run(ctx)
+	waitUntil(t, ctx, "six replies", func() bool { return len(g.bot.texts()) >= 6 })
 	cancel()
 
-	backend.mu.Lock()
-	defer backend.mu.Unlock()
-	if strings.Join(backend.sends, "|") != "t7: 1 (force)" {
-		t.Errorf("sends = %v (the other chat's message must never arrive)", backend.sends)
+	sends, keys := g.backend.typed()
+	if sends != "t7: run the tests" {
+		t.Errorf("sends = %q (the other chat's message must never arrive)", sends)
 	}
-	if strings.Join(backend.keys, "|") != "t7: esc" {
-		t.Errorf("keys = %v", backend.keys)
+	if keys != "t7: esc" {
+		t.Errorf("keys = %q", keys)
 	}
-	bot.mu.Lock()
-	defer bot.mu.Unlock()
-	var texts []string
-	for _, p := range bot.said {
+	g.bot.mu.Lock()
+	for _, p := range g.bot.said {
 		if p["chat_id"] != "123" {
 			t.Errorf("answered chat %v", p["chat_id"])
 		}
-		texts = append(texts, p["text"].(string))
 	}
-	want := []string{"📨 Sent to api / 1 (t7)", "⌨️ Pressed esc in api / 1 (t7)", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⚠️ api / 1 (t7) · claude-code — blocked: Fix tests"}
+	g.bot.mu.Unlock()
+	texts := g.bot.texts()
+	want := []string{"📨 Sent to api / 1 (t7)", "⌨️ Pressed esc in api / 1 (t7)", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⏳ api / 1 (t7) · claude-code — working: Fix tests"}
 	for i, w := range want {
 		if !strings.Contains(texts[i], w) {
 			t.Errorf("reply %d = %q, want it to contain %q", i, texts[i], w)
@@ -187,9 +655,9 @@ func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
 // A program names its own state (OSC 7501), so the state is as untrusted as a
 // title: it must not reach Telegram as markup.
 func TestAgentsListEscapesTheStateAProgramReports(t *testing.T) {
-	r := &Telegram{Agents: func() []herdr.Agent {
-		return []herdr.Agent{{Source: "core", Address: "t7", App: "tool", State: `<a href="https://example.com">idle</a>`}}
-	}}
+	w := &watch.Watcher{}
+	w.Observe(herdr.Agent{Source: "core", Address: "t7", App: "tool", State: `<a href="https://example.com">idle</a>`}, true)
+	r := &Telegram{Watcher: w}
 	got := r.list()
 	if strings.Contains(got, "<a ") || !strings.Contains(got, "&lt;a href=") {
 		t.Errorf("list = %q, want the state escaped", got)
@@ -248,9 +716,9 @@ func TestABatchThatCannotBeReadIsSkippedNotAskedForForever(t *testing.T) {
 	s := httptest.NewServer(bot)
 	defer s.Close()
 	r := &Telegram{
-		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
-		Agents: func() []herdr.Agent { return nil },
-		Logf:   func(string, ...any) {},
+		Bot:     &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Watcher: &watch.Watcher{},
+		Logf:    func(string, ...any) {},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -273,9 +741,9 @@ func TestAFailedPollIsRetriedWithoutDroppingUpdates(t *testing.T) {
 	s := httptest.NewServer(bot)
 	defer s.Close()
 	r := &Telegram{
-		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
-		Agents: func() []herdr.Agent { return nil },
-		Logf:   func(string, ...any) {},
+		Bot:     &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Watcher: &watch.Watcher{},
+		Logf:    func(string, ...any) {},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -330,15 +798,16 @@ func TestOnlyAnAllowedPersonCanAnswerInAGroup(t *testing.T) {
 	s := httptest.NewServer(bot)
 	defer s.Close()
 	backend := &fakeBackend{}
-	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: "working"}
+	w := &watch.Watcher{}
+	w.Observe(t7("working"), true)
 	r := &Telegram{
 		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL},
 		AllowedUsers: []int64{owner},
-		Lookup:       func(string) (herdr.Backend, herdr.Agent, bool) { return backend, agent, true },
-		Agents:       func() []herdr.Agent { return nil },
+		Watcher:      w,
+		Backends:     map[string]herdr.Backend{"core": backend},
 		Logf:         func(string, ...any) {},
 	}
-	r.Remember(77, agent.Key())
+	r.Remember(77, "core/t7")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	go r.Run(ctx)
@@ -376,14 +845,15 @@ func TestInAPrivateChatTheSenderMustBeThePersonItBelongsTo(t *testing.T) {
 	s := httptest.NewServer(bot)
 	defer s.Close()
 	backend := &fakeBackend{}
-	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", State: "working"}
+	w := &watch.Watcher{}
+	w.Observe(t7("working"), true)
 	r := &Telegram{
-		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
-		Lookup: func(string) (herdr.Backend, herdr.Agent, bool) { return backend, agent, true },
-		Agents: func() []herdr.Agent { return nil },
-		Logf:   func(string, ...any) {},
+		Bot:      &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Watcher:  w,
+		Backends: map[string]herdr.Backend{"core": backend},
+		Logf:     func(string, ...any) {},
 	}
-	r.Remember(77, agent.Key())
+	r.Remember(77, "core/t7")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	go r.Run(ctx)
@@ -397,82 +867,46 @@ func TestInAPrivateChatTheSenderMustBeThePersonItBelongsTo(t *testing.T) {
 }
 
 func TestButtonsPressKeysOnlyWhileTheAgentWaits(t *testing.T) {
-	bot := &fakeBot{updates: [][]map[string]any{{
-		tap(20, 666, "key:1", 77), // another chat: ignored
-		tap(21, 123, "key:2", 77), // pressed while blocked
-		tap(22, 123, "key:x", 77), // not a key we offer
-	}}}
-	s := httptest.NewServer(bot)
-	defer s.Close()
-	backend := &fakeBackend{}
-	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: "blocked"}
-	var mu sync.Mutex
-	r := &Telegram{
-		Bot: &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
-		Lookup: func(string) (herdr.Backend, herdr.Agent, bool) {
-			mu.Lock()
-			defer mu.Unlock()
-			return backend, agent, true
-		},
-		Agents: func() []herdr.Agent { return nil },
-		Logf:   func(string, ...any) {},
+	g := newRig(t)
+	note := g.asks(askLs)
+	g.do(
+		tap(20, 666, "key:1", note),  // another chat: ignored
+		tap(21, 123, "key:x", note),  // not a key we offer
+		tap(22, 123, "launch", note), // not a button we offer
+		tap(23, 123, "key:2", note),  // pressed while blocked
+	)
+	if a := g.bot.answers(); len(a) != 3 || a[0] != "Unknown button." || a[1] != "Unknown button." || a[2] != "Pressed 2" {
+		t.Errorf("answers = %q", a)
 	}
-	r.Remember(77, agent.Key())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go r.Run(ctx)
-
-	waitFor := func(what string, ok func() bool) {
-		for !ok() {
-			select {
-			case <-ctx.Done():
-				t.Fatalf("timed out waiting for %s", what)
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-	}
-	answers := func() []string {
-		bot.mu.Lock()
-		defer bot.mu.Unlock()
-		var out []string
-		for _, p := range bot.calls {
-			if p.method == "answerCallbackQuery" {
-				out = append(out, p.params["text"].(string))
-			}
-		}
-		return out
-	}
-	waitFor("two answers", func() bool { return len(answers()) >= 2 })
-	if a := answers(); a[0] != "Pressed 2" || a[1] != "Unknown button." {
-		t.Errorf("answers = %v", a)
-	}
-
 	// The agent moves on; an old button must not type into its new screen.
-	mu.Lock()
-	agent.State = "working"
-	mu.Unlock()
-	bot.mu.Lock()
-	bot.updates = append(bot.updates, []map[string]any{tap(23, 123, "key:1", 77)})
-	bot.mu.Unlock()
-	waitFor("the stale tap", func() bool { return len(answers()) >= 3 })
-	cancel()
-	if a := answers(); a[2] != "It isn't waiting for an answer any more." {
-		t.Errorf("stale answer = %q", a[2])
+	g.becomes("working")
+	g.do(tap(24, 123, "key:1", note))
+	if a := g.bot.answers(); len(a) != 4 || a[3] != "It isn't waiting for an answer any more." {
+		t.Errorf("answers = %q", a)
 	}
-	backend.mu.Lock()
-	defer backend.mu.Unlock()
-	if strings.Join(backend.keys, "|") != "t7: 2" {
-		t.Errorf("keys = %v", backend.keys)
+	if _, keys := g.backend.typed(); keys != "t7: 2" {
+		t.Errorf("keys = %q", keys)
 	}
-	bot.mu.Lock()
-	defer bot.mu.Unlock()
+	g.bot.mu.Lock()
+	defer g.bot.mu.Unlock()
 	edits := 0
-	for _, p := range bot.calls {
+	for _, p := range g.bot.calls {
 		if p.method == "editMessageReplyMarkup" {
 			edits++
 		}
 	}
 	if edits != 2 {
 		t.Errorf("buttons removed %d times, want after the press and after the stale tap", edits)
+	}
+}
+
+// A message for an agent that is gone, or that was never about one.
+func TestATapThatLeadsNowhereSaysSo(t *testing.T) {
+	g := newRig(t)
+	g.r.Remember(77, "core/t9") // the watcher never saw t9
+	g.do(tap(1, 123, "key:1", 76), tap(2, 123, "key:1", 77))
+	a := g.bot.answers()
+	if len(a) != 2 || !strings.Contains(a[0], "don't know which agent") || a[1] != "That agent is gone." {
+		t.Errorf("answers = %q", a)
 	}
 }

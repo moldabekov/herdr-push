@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -179,30 +178,15 @@ func run(path string) error {
 		nt := n.Notifier()
 		w.Targets = append(w.Targets, watch.Target{Notifier: nt, Wants: func(ev string) bool { return n.Wants(ev, c.On) }})
 		if n.Reply {
-			bot := nt.(*notify.Telegram)
 			replies = &reply.Telegram{
-				Bot:          bot,
+				Bot:          nt.(*notify.Telegram),
+				Watcher:      w,
+				Backends:     byName,
 				AllowedUsers: n.Users,
 				ScreenLines:  *c.ScreenLines,
 				Logf:         log.Printf,
-				Agents:       w.Agents,
-				Lookup: func(key string) (herdr.Backend, herdr.Agent, bool) {
-					a, _, ok := w.Agent(key)
-					if !ok {
-						return nil, a, false
-					}
-					b, ok := byName[a.Source]
-					return b, a, ok
-				},
 			}
-			w.OnSent = func(d watch.Delivery) {
-				if d.Notifier != bot || d.Sent.ID == "" {
-					return
-				}
-				if id, err := strconv.ParseInt(d.Sent.ID, 10, 64); err == nil {
-					replies.Remember(id, d.Agent.Key())
-				}
-			}
+			w.OnSent = replies.Delivered
 		}
 	}
 	if replies != nil {
