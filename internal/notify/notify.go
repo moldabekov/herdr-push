@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Message is one notification about one agent.
@@ -335,27 +337,93 @@ type Option struct {
 	Label string // "1 · Yes"
 }
 
-var optionLine = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→*]\s*)?([1-9])[.)]\s+(.+?)[\s│|]*$`)
+// Prompt is what a screen asks, as far as it can be read: the numbered
+// choices at its bottom and the lines right above them, where the question
+// is.
+type Prompt struct {
+	Options []Option
+	Above   []string // the lines above the choices, nearest first, without frames
+}
 
-// Options finds the numbered choices at the bottom of a screen: the last run
-// of lines numbered 1, 2, 3... in order, at most 9.
-func Options(screen string) []Option {
-	var opts []Option
-	for _, line := range strings.Split(screen, "\n") {
+// Same reports whether two screens ask the same thing: the same choices under
+// the same lines. "1. Yes" reads the same under any question, so the choices
+// alone do not tell. A screen without choices is the same as nothing.
+func (p Prompt) Same(q Prompt) bool {
+	return len(p.Options) > 0 && slices.Equal(p.Options, q.Options) && slices.Equal(p.Above, q.Above)
+}
+
+const (
+	// maxBelow is how many lines of text may follow a menu: a wrapped last
+	// choice and a line of key hints. With more, the numbered list is
+	// something the agent wrote earlier and not what it asks now.
+	maxBelow = 3
+	// aboveLines is how many lines above the choices are kept as the question.
+	aboveLines = 6
+)
+
+// optionLine matches one choice: an optional cursor, a digit, the label.
+var optionLine = regexp.MustCompile(`^[\s│|]*(?:([❯›>▶→*])\s*)?([1-9])[.)]\s+(.+?)[\s│|]*$`)
+
+// bare returns a line without its frame and spacing. It is empty for a line
+// that only draws a frame.
+func bare(line string) string {
+	return strings.TrimFunc(line, func(r rune) bool {
+		return unicode.IsSpace(r) || r >= 0x2500 && r <= 0x257F || strings.ContainsRune("|+-=_", r)
+	})
+}
+
+// lastList finds the last run of lines numbered 1, 2, 3... in order, at most
+// 9. It returns the choices, the index of the first and the last of their
+// lines, and whether one of them carries a cursor.
+func lastList(lines []string) (opts []Option, first, last int, cursor bool) {
+	for i, line := range lines {
 		m := optionLine.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
-		n := m[1]
-		if n == "1" {
-			opts = opts[:0] // a new list starts; keep only the last one
-		} else if len(opts) == 0 || opts[len(opts)-1].Key != string(rune('0'+len(opts))) || n != string(rune('1'+len(opts))) {
+		n := m[2]
+		switch {
+		case n == "1":
+			opts, first, cursor = nil, i, false // a new list starts; keep only the last one
+		case len(opts) == 0 || n != string(rune('1'+len(opts))):
 			continue // not the next number of the current list
 		}
-		opts = append(opts, Option{Key: n, Label: n + " · " + strings.TrimSpace(m[2])})
+		opts = append(opts, Option{Key: n, Label: n + " · " + strings.TrimSpace(m[3])})
+		last, cursor = i, cursor || m[1] != ""
 	}
-	return opts
+	return opts, first, last, cursor
 }
+
+// ReadPrompt reads what a screen asks. A numbered list is a menu only when
+// it is the last thing on the screen: nothing but a frame may follow it, or,
+// when a cursor marks one of its lines, a few lines of hints. A list further
+// up is the agent's own text, and its numbers are not choices.
+func ReadPrompt(screen string) Prompt {
+	lines := strings.Split(screen, "\n")
+	opts, first, last, cursor := lastList(lines)
+	if len(opts) == 0 {
+		return Prompt{}
+	}
+	below := 0
+	for _, line := range lines[last+1:] {
+		if bare(line) != "" {
+			below++
+		}
+	}
+	if below > maxBelow || below > 0 && !cursor {
+		return Prompt{}
+	}
+	var above []string
+	for i := first - 1; i >= 0 && len(above) < aboveLines; i-- {
+		if b := bare(lines[i]); b != "" {
+			above = append(above, b)
+		}
+	}
+	return Prompt{Options: opts, Above: above}
+}
+
+// Options finds the numbered choices a screen offers, see ReadPrompt.
+func Options(screen string) []Option { return ReadPrompt(screen).Options }
 
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
 	var rows [][]Button

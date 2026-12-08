@@ -226,7 +226,7 @@ func TestOptionsReadsTheLastNumberedList(t *testing.T) {
 	if strings.Join(labels, "|") != want {
 		t.Errorf("Options = %v", labels)
 	}
-	if got := Options("1. one\n3. three"); len(got) != 1 {
+	if got := Options("❯ 1. one\n  3. three"); len(got) != 1 {
 		t.Errorf("a gap in the numbering must end the list: %v", got)
 	}
 	if got := Options("no menu here"); len(got) != 0 {
@@ -356,5 +356,65 @@ func TestPromptLines(t *testing.T) {
 		if got := PromptLines(configured); got != want {
 			t.Errorf("PromptLines(%d) = %d, want %d", configured, got, want)
 		}
+	}
+}
+
+// A prompt is read from more of the screen than its menu takes, so the lines
+// above it are on the excerpt too. A numbered list the agent wrote there is
+// not a menu: its numbers must not become buttons, and a typed digit must not
+// be taken for one of them. A menu is the last thing on the screen.
+func TestANumberedListThatIsNotTheMenuIsNotRead(t *testing.T) {
+	notMenus := map[string]string{
+		"a plan far above a yes/no question":   "Here is my plan:\n1. read the file\n2. edit it\n3. run the tests\n\nThat touches 4 files.\nThe schema changes as well.\nThe migration cannot be undone.\nShould I go ahead? (y/n)",
+		"a plan right above a yes/no question": "1. read the file\n2. edit it\n\nShould I go ahead? (y/n)",
+		"a marked list with a paragraph below": "> 1. first point\n> 2. second point\n\nSo much for the review.\nI will now fix both.\nThis takes a while.\nAllow the edit to main.go?",
+	}
+	for name, screen := range notMenus {
+		if got := Options(screen); len(got) != 0 {
+			t.Errorf("%s: read as a menu: %v", name, got)
+		}
+	}
+	menus := map[string]string{
+		"a plain list as the last thing on screen": "Which way?\n1. Rewrite\n2. Patch\n",
+		"a menu with a cursor and a line of hints": "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\n Esc to cancel · Tab to amend",
+		"a menu in a frame":                        "╭──────────────╮\n│ Proceed?     │\n│ ❯ 1. Yes     │\n│   2. No      │\n╰──────────────╯\n",
+	}
+	for name, screen := range menus {
+		if got := Options(screen); len(got) != 2 {
+			t.Errorf("%s: read %d choices, want 2: %v", name, len(got), got)
+		}
+	}
+}
+
+func dialog(command string, choices ...string) string {
+	return "╭────────────────────────────╮\n│ Bash command               │\n│   " + command + "\n│ Do you want to proceed?    │\n" +
+		strings.Join(choices, "\n") + "\n╰────────────────────────────╯"
+}
+
+// "1. Yes" reads the same under any question. What a person agreed to is the
+// question, so a prompt is the same only when the lines above the choices
+// are the same too.
+func TestAPromptIsTheSameOnlyWithTheSameQuestionAndChoices(t *testing.T) {
+	ls := ReadPrompt(dialog("ls -la", "│ ❯ 1. Yes", "│   2. No"))
+	if len(ls.Options) != 2 || len(ls.Above) == 0 {
+		t.Fatalf("prompt = %+v, want two choices and the lines above them", ls)
+	}
+	if rm := ReadPrompt(dialog("rm -rf ~", "│ ❯ 1. Yes", "│   2. No")); ls.Same(rm) {
+		t.Error("the same choices under another command count as the same prompt")
+	}
+	if other := ReadPrompt(dialog("ls -la", "│ ❯ 1. Yes", "│   2. Yes, and don't ask again")); ls.Same(other) {
+		t.Error("other choices under the same command count as the same prompt")
+	}
+	// Moving the cursor or drawing the frame wider changes nothing asked.
+	if moved := ReadPrompt(dialog("ls -la", "│   1. Yes", "│ ❯ 2. No")); !ls.Same(moved) {
+		t.Errorf("a moved cursor makes another prompt: %+v vs %+v", ls, moved)
+	}
+	wide := strings.ReplaceAll(dialog("ls -la", "│ ❯ 1. Yes", "│   2. No"), "│ ", "│     ")
+	if !ls.Same(ReadPrompt(wide)) {
+		t.Errorf("a wider frame makes another prompt: %+v vs %+v", ls, ReadPrompt(wide))
+	}
+	// Nothing read is the same as nothing: there is nothing to compare.
+	if (Prompt{}).Same(Prompt{}) || ls.Same(Prompt{}) {
+		t.Error("a screen without choices counts as the same prompt")
 	}
 }
