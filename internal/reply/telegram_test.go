@@ -216,7 +216,8 @@ type rig struct {
 	backend *fakeBackend
 	w       *watch.Watcher
 	r       *Telegram
-	logged  []string
+	logMu   sync.Mutex
+	logged  []string // read it through log: Run writes it from its own goroutine
 }
 
 func newRig(t *testing.T) *rig {
@@ -224,7 +225,11 @@ func newRig(t *testing.T) *rig {
 	g := &rig{t: t, bot: &fakeBot{}, backend: &fakeBackend{}}
 	s := httptest.NewServer(g.bot)
 	t.Cleanup(s.Close)
-	logf := func(format string, args ...any) { g.logged = append(g.logged, fmt.Sprintf(format, args...)) }
+	logf := func(format string, args ...any) {
+		g.logMu.Lock()
+		defer g.logMu.Unlock()
+		g.logged = append(g.logged, fmt.Sprintf(format, args...))
+	}
 	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
 	g.w = &watch.Watcher{
 		ScreenLines: 8,
@@ -240,6 +245,13 @@ func newRig(t *testing.T) *rig {
 	}
 	g.w.OnSent = g.r.Delivered
 	return g
+}
+
+// log returns everything logged so far.
+func (g *rig) log() string {
+	g.logMu.Lock()
+	defer g.logMu.Unlock()
+	return strings.Join(g.logged, "\n")
 }
 
 // t7 is the agent the tests talk to.
@@ -617,7 +629,7 @@ func TestOnlyTheBotsOwnDeliveriesAreRemembered(t *testing.T) {
 	if !strings.Contains(g.bot.lastText(), "I don't know which agent") {
 		t.Errorf("the bot said %q", g.bot.lastText())
 	}
-	if log := strings.Join(g.logged, "\n"); !strings.Contains(log, "seventy-eight") {
+	if log := g.log(); !strings.Contains(log, "seventy-eight") {
 		t.Errorf("a message id that is not a number passed unnoticed: log %q", log)
 	}
 }
@@ -817,7 +829,7 @@ func TestNothingIsReadBeforeEarlierMessagesAreSkipped(t *testing.T) {
 	if got := g.bot.offsets(); len(got) < 3 || got[0] != -1 || got[1] != -1 || got[2] != 10 {
 		t.Errorf("getUpdates offsets = %v, want the skip tried again before anything is read", got)
 	}
-	if log := strings.Join(g.logged, "\n"); !strings.Contains(log, "could not skip") {
+	if log := g.log(); !strings.Contains(log, "could not skip") {
 		t.Errorf("the failed skip passed unnoticed: log %q", log)
 	}
 }
@@ -834,7 +846,7 @@ func TestAFailedDropIsNotReportedAsDone(t *testing.T) {
 	go g.r.Run(ctx)
 	waitUntil(t, ctx, "the answer to /agents", func() bool { return len(g.bot.texts()) >= 1 })
 	cancel()
-	log := strings.Join(g.logged, "\n")
+	log := g.log()
 	if strings.Contains(log, "; dropped the pending messages") {
 		t.Errorf("the log claims a drop that failed: %q", log)
 	}
