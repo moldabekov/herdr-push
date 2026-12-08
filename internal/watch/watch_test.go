@@ -39,21 +39,34 @@ func agent(addr, state string) herdr.Agent {
 	return herdr.Agent{Source: "core", Address: addr, App: "claude-code", Where: "api / 1", State: state}
 }
 
-func TestObserveIgnoresTheFirstSnapshotAndRepeats(t *testing.T) {
+// An agent that waits for someone is always told: when it starts to wait,
+// and when it already waits the first time it is seen, at the start as well
+// as later. Without that, nothing could answer a prompt that was up before
+// herdr-push started. Everything else seen for the first time stays quiet:
+// it would replay what is already on screen.
+func TestObserveAnnouncesWhatWaitsAndIgnoresRepeats(t *testing.T) {
 	now := time.Unix(1000, 0)
 	w := &Watcher{Cooldown: 10 * time.Second, Now: func() time.Time { return now }}
+	for _, state := range []string{"working", "done", "idle", "error"} {
+		if ev := w.Observe(agent("s-"+state, state), true); ev != "" {
+			t.Errorf("the first snapshot told %q for an agent that is %s", ev, state)
+		}
+	}
+	if ev := w.Observe(agent("t1", "blocked"), true); ev != "blocked" {
+		t.Fatalf("an agent that waits in the first snapshot = %q, want blocked", ev)
+	}
+	// The same prompt reported again is not news, in an event or a snapshot.
+	if ev := w.Observe(agent("t1", "blocked"), false); ev != "" {
+		t.Fatalf("the same blocked state notified again: %q", ev)
+	}
 	if ev := w.Observe(agent("t1", "blocked"), true); ev != "" {
-		t.Fatalf("a snapshot notified %q", ev)
+		t.Fatalf("the same blocked state in a later snapshot notified again: %q", ev)
 	}
 	if ev := w.Observe(agent("t1", "working"), false); ev != "" {
 		t.Fatalf("working notified %q", ev)
 	}
 	if ev := w.Observe(agent("t1", "blocked"), false); ev != "blocked" {
 		t.Fatalf("blocked = %q", ev)
-	}
-	// The same prompt reported again is not news.
-	if ev := w.Observe(agent("t1", "blocked"), false); ev != "" {
-		t.Fatalf("the same blocked state notified again: %q", ev)
 	}
 	// An agent first seen mid-stream notifies only when it already waits.
 	if ev := w.Observe(agent("t2", "done"), false); ev != "" {
@@ -150,8 +163,8 @@ func (s *scriptedBackend) Watch(ctx context.Context, obs herdr.Observer) error {
 
 // The stream restarts from a snapshot after the core restarts or the
 // subscriber falls behind. A prompt that appeared in between still waits for
-// someone, so the new snapshot must announce it. The first snapshot of all
-// stays quiet: it would replay what is already on screen.
+// someone, so the new snapshot must announce it. A prompt that was announced
+// before is not announced again.
 func TestAPromptThatAppearedWhileReconnectingIsAnnounced(t *testing.T) {
 	b := &scriptedBackend{runs: [][]observation{
 		{{agent("t1", "working"), true}, {agent("t2", "blocked"), true}}, // the first snapshot
@@ -176,16 +189,16 @@ func TestAPromptThatAppearedWhileReconnectingIsAnnounced(t *testing.T) {
 		sort.Strings(out)
 		return out
 	}
-	for len(got()) < 2 {
+	for len(got()) < 3 {
 		select {
 		case <-ctx.Done():
-			t.Fatalf("notified %v, want the prompts of t1 and t3", got())
+			t.Fatalf("notified %v, want the prompts of t1, t2 and t3", got())
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
 	time.Sleep(50 * time.Millisecond) // anything wrongly announced would arrive by now
-	if g := got(); len(g) != 2 || g[0] != "blocked t1" || g[1] != "blocked t3" {
-		t.Errorf("notified %v, want only the prompts of t1 and t3 (t2 was already waiting at the start)", g)
+	if g := strings.Join(got(), ", "); g != "blocked t1, blocked t2, blocked t3" {
+		t.Errorf("notified %q, want each prompt once (t2 waited in both snapshots)", g)
 	}
 }
 
@@ -235,7 +248,6 @@ func TestAReconnectChangesTheRevisionOfAnAgentThatStillWaits(t *testing.T) {
 	w := &Watcher{}
 	w.Observe(agent("t1", "blocked"), true)
 	_, before, _ := w.Agent("core/t1")
-	w.resume("core")
 	if ev := w.Observe(agent("t1", "blocked"), true); ev != "" {
 		t.Errorf("the same prompt after a reconnect notified %q", ev)
 	}

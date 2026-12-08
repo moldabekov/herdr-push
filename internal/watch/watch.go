@@ -66,13 +66,12 @@ type Watcher struct {
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
 
-	mu      sync.Mutex
-	state   map[string]string    // agent key -> last state
-	last    map[string]time.Time // agent key + event -> last notification
-	seen    map[string]herdr.Agent
-	turn    map[string]time.Time // agent key -> when its current turn started
-	resumed map[string]bool      // backend name -> its stream has restarted at least once
-	rev     map[string]uint64    // agent key -> revision, see Agent
+	mu    sync.Mutex
+	state map[string]string    // agent key -> last state
+	last  map[string]time.Time // agent key + event -> last notification
+	seen  map[string]herdr.Agent
+	turn  map[string]time.Time // agent key -> when its current turn started
+	rev   map[string]uint64    // agent key -> revision, see Agent
 }
 
 func busy(state string) bool { return state == "working" || state == "blocked" }
@@ -94,10 +93,11 @@ func (w *Watcher) now() time.Time {
 
 // Agent returns the last known state of an agent and its revision.
 //
-// The revision names one status of that agent. It changes whenever the state,
-// the kind or the message does, and after the stream restarted, when what
-// happened in between is unknown. Two prompts of one agent thus never share a
-// revision, even when both read "blocked".
+// The revision names one status of that agent. It starts at 1 and changes
+// whenever the state, the kind or the message does, and whenever a known
+// agent comes in a snapshot: the stream restarted then, and what happened in
+// between is unknown. Two prompts of one agent thus never share a revision,
+// even when both read "blocked".
 func (w *Watcher) Agent(key string) (herdr.Agent, uint64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -121,17 +121,8 @@ func (w *Watcher) Agents() []herdr.Agent {
 func (w *Watcher) init() {
 	if w.state == nil {
 		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
-		w.resumed, w.rev = map[string]bool{}, map[string]uint64{}
+		w.rev = map[string]uint64{}
 	}
-}
-
-// resume records that a backend's stream ended and starts again. Its next
-// snapshot then shows what changed while nothing was followed.
-func (w *Watcher) resume(backend string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.init()
-	w.resumed[backend] = true
 }
 
 // newQuestion reports whether a blocked agent asks something else than it did.
@@ -158,7 +149,7 @@ func (w *Watcher) observe(a herdr.Agent, initial bool) (string, uint64) {
 	w.init()
 	key := a.Key()
 	before, known := w.seen[key]
-	if !known || !sameStatus(before, a) || initial && w.resumed[a.Source] {
+	if !known || initial || !sameStatus(before, a) {
 		w.rev[key]++
 	}
 	return w.event(a, initial), w.rev[key]
@@ -178,12 +169,13 @@ func (w *Watcher) event(a herdr.Agent, initial bool) string {
 	if !busy(a.State) {
 		delete(w.turn, key)
 	}
-	// The first snapshot is not a change: it shows what is already on screen.
-	// A snapshot after the stream restarted is compared like any event, so
-	// what happened in between is told. An agent first seen while already
-	// blocked still waits for someone, so that one notifies.
-	firstLook := initial && !w.resumed[a.Source]
-	if firstLook || !known && a.State != "blocked" {
+	// An agent seen for the first time is not a change: telling it would
+	// replay what is already on screen. One that already waits for someone
+	// is told all the same, at the start as well as later: nothing else
+	// would make its prompt answerable. A known agent is compared with what
+	// was known, in a snapshot too, so what happened while the stream was
+	// down is told.
+	if !known && a.State != "blocked" {
 		return ""
 	}
 	ev := Event(prev, a.State)
@@ -272,7 +264,6 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 		if w.now().Sub(started) > time.Minute {
 			backoff = time.Second
 		}
-		w.resume(b.Name())
 		w.logf("%s: %v; reconnecting in %s", b.Name(), err, backoff)
 		select {
 		case <-ctx.Done():
