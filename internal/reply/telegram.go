@@ -3,6 +3,7 @@ package reply
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"sort"
@@ -84,26 +85,48 @@ func (t *Telegram) logf(format string, args ...any) {
 	}
 }
 
+// dropBacklog forgets every pending update and returns the offset after the
+// last one. When it cannot, it returns the offset it was given and the error.
+func (t *Telegram) dropBacklog(ctx context.Context, offset int64) (int64, error) {
+	var pending []update
+	if err := t.Bot.Call(ctx, "getUpdates", map[string]any{"offset": -1, "timeout": 0}, &pending); err != nil {
+		return offset, err
+	}
+	if len(pending) > 0 {
+		return pending[len(pending)-1].UpdateID + 1, nil
+	}
+	return offset, nil
+}
+
+// poll waits for updates from offset on.
+func (t *Telegram) poll(ctx context.Context, offset int64) ([]update, error) {
+	var ups []update
+	pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
+	defer cancel()
+	params := map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}
+	return ups, t.Bot.Call(pctx, "getUpdates", params, &ups)
+}
+
 // Run polls for messages until ctx ends.
 func (t *Telegram) Run(ctx context.Context) {
-	var offset int64
 	// Skip whatever was sent while herdr-push was not running: an old reply
 	// must not reach an agent that has moved on.
-	var pending []update
-	if err := t.Bot.Call(ctx, "getUpdates", map[string]any{"offset": -1, "timeout": 0}, &pending); err == nil && len(pending) > 0 {
-		offset = pending[len(pending)-1].UpdateID + 1
-	}
+	offset, _ := t.dropBacklog(ctx, 0)
 	backoff := time.Second
 	for ctx.Err() == nil {
-		var ups []update
-		pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
-		err := t.Bot.Call(pctx, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}, &ups)
-		cancel()
+		ups, err := t.poll(ctx, offset)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			t.logf("telegram replies: %v; retrying in %s", err, backoff)
+			if errors.Is(err, notify.ErrUnreadable) {
+				// Asking again would return the same batch and stop replies
+				// for good. Dropping it loses at most some answers.
+				offset, _ = t.dropBacklog(ctx, offset)
+				t.logf("telegram replies: %v; dropped the pending messages", err)
+			} else {
+				t.logf("telegram replies: %v; retrying in %s", err, backoff)
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -117,13 +140,18 @@ func (t *Telegram) Run(ctx context.Context) {
 		backoff = time.Second
 		for _, u := range ups {
 			offset = u.UpdateID + 1
-			if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
-				t.handle(ctx, u.Message)
-			}
-			if c := u.CallbackQuery; c != nil && c.Message != nil && strconv.FormatInt(c.Message.Chat.ID, 10) == t.Bot.ChatID {
-				t.tap(ctx, c)
-			}
+			t.dispatch(ctx, u)
 		}
+	}
+}
+
+// dispatch hands one update to its handler when it comes from the configured chat.
+func (t *Telegram) dispatch(ctx context.Context, u update) {
+	if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
+		t.handle(ctx, u.Message)
+	}
+	if c := u.CallbackQuery; c != nil && c.Message != nil && strconv.FormatInt(c.Message.Chat.ID, 10) == t.Bot.ChatID {
+		t.tap(ctx, c)
 	}
 }
 

@@ -50,6 +50,9 @@ type fakeBot struct {
 	updates [][]map[string]any
 	said    []map[string]any
 	calls   []call
+	// The next polls for new updates fail: garbled answers them with a body
+	// that is not JSON, broken with an HTTP 500.
+	garbled, broken int
 }
 
 type call struct {
@@ -69,6 +72,14 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var ups []map[string]any
 		if params["offset"].(float64) == -1 {
 			ups = []map[string]any{{"update_id": 9}} // a stale update from before the start
+		} else if b.garbled > 0 {
+			b.garbled--
+			_, _ = io.WriteString(w, `{"ok":true,"result":[{"update_id":10,"message":{"text":"cut off he`)
+			return
+		} else if b.broken > 0 {
+			b.broken--
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
 		} else if len(b.updates) > 0 {
 			ups, b.updates = b.updates[0], b.updates[1:]
 		} else {
@@ -173,6 +184,97 @@ func TestAgentsListEscapesTheStateAProgramReports(t *testing.T) {
 	got := r.list()
 	if strings.Contains(got, "<a ") || !strings.Contains(got, "&lt;a href=") {
 		t.Errorf("list = %q, want the state escaped", got)
+	}
+}
+
+// offsets lists the offset of every getUpdates call so far.
+func (b *fakeBot) offsets() []float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []float64
+	for _, c := range b.calls {
+		if c.method == "getUpdates" {
+			out = append(out, c.params["offset"].(float64))
+		}
+	}
+	return out
+}
+
+func (b *fakeBot) texts() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, p := range b.said {
+		out = append(out, p["text"].(string))
+	}
+	return out
+}
+
+func waitUntil(t *testing.T, ctx context.Context, what string, ok func() bool) {
+	t.Helper()
+	for !ok() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", what)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func count(xs []float64, x float64) int {
+	n := 0
+	for _, v := range xs {
+		if v == x {
+			n++
+		}
+	}
+	return n
+}
+
+// Anyone can write to a bot, so a batch of pending updates can be something
+// this program cannot read. Asking for the same batch again would stop
+// replies for good; dropping the backlog loses at most some answers.
+func TestABatchThatCannotBeReadIsSkippedNotAskedForForever(t *testing.T) {
+	bot := &fakeBot{garbled: 1, updates: [][]map[string]any{{msg(30, 123, "/agents", 0)}}}
+	s := httptest.NewServer(bot)
+	defer s.Close()
+	r := &Telegram{
+		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Agents: func() []herdr.Agent { return nil },
+		Logf:   func(string, ...any) {},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+	waitUntil(t, ctx, "the answer to /agents", func() bool { return len(bot.texts()) >= 1 })
+	cancel()
+	if got := bot.texts()[0]; !strings.Contains(got, "No agents") {
+		t.Errorf("answer = %q", got)
+	}
+	// -1 at the start, 10 garbled, -1 again to drop the backlog, then 10 on.
+	if got := bot.offsets(); len(got) < 4 || got[0] != -1 || got[1] != 10 || got[2] != -1 || got[3] != 10 {
+		t.Errorf("getUpdates offsets = %v, want the backlog dropped once after the garbled batch", got)
+	}
+}
+
+// A failed request says nothing about the updates themselves: they must be
+// asked for again, not dropped.
+func TestAFailedPollIsRetriedWithoutDroppingUpdates(t *testing.T) {
+	bot := &fakeBot{broken: 1, updates: [][]map[string]any{{msg(30, 123, "/agents", 0)}}}
+	s := httptest.NewServer(bot)
+	defer s.Close()
+	r := &Telegram{
+		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Agents: func() []herdr.Agent { return nil },
+		Logf:   func(string, ...any) {},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+	waitUntil(t, ctx, "the answer to /agents", func() bool { return len(bot.texts()) >= 1 })
+	cancel()
+	if got := bot.offsets(); count(got, -1) != 1 {
+		t.Errorf("getUpdates offsets = %v, want the backlog dropped only at the start", got)
 	}
 }
 

@@ -102,10 +102,25 @@ var Client = &http.Client{}
 // DefaultTimeout bounds a request whose context has no deadline.
 var DefaultTimeout = 15 * time.Second
 
+// ErrUnreadable marks an answer that arrived but cannot be used: larger than
+// the cap, or not the JSON the service promises. Asking again gets the same
+// answer, so a caller must not simply retry.
+var ErrUnreadable = errors.New("unreadable response")
+
+// TelegramMaxResponse caps a Bot API response. A full batch of 100 updates
+// stays far below it.
+var TelegramMaxResponse = 16 << 20
+
 // post sends body to target. Errors never contain target's path or query:
 // Telegram puts the bot token in the path, and Discord and Slack webhook URLs
 // are secrets themselves.
 func post(ctx context.Context, target string, body []byte, header http.Header) ([]byte, error) {
+	return postLimit(ctx, target, body, header, 1<<20)
+}
+
+// postLimit is post with a cap on the response size. A larger response is
+// ErrUnreadable: cutting it would hand the caller half a document.
+func postLimit(ctx context.Context, target string, body []byte, header http.Header, limit int) ([]byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
@@ -136,9 +151,12 @@ func post(ctx context.Context, target string, body []byte, header http.Header) (
 		return nil, fmt.Errorf("%s: %w", host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if resp.StatusCode/100 != 2 {
 		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
+	}
+	if len(out) > limit {
+		return nil, fmt.Errorf("%s: %w: larger than %d bytes", host, ErrUnreadable, limit)
 	}
 	return out, nil
 }
@@ -199,7 +217,7 @@ func (t *Telegram) api() string {
 
 // Call invokes a Bot API method and decodes its result.
 func (t *Telegram) Call(ctx context.Context, method string, params any, result any) error {
-	out, err := post(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil)
+	out, err := postLimit(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil, TelegramMaxResponse)
 	if err != nil {
 		if t.Token != "" && strings.Contains(err.Error(), t.Token) { // belt and braces
 			return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), t.Token, "<token>"))
@@ -212,13 +230,16 @@ func (t *Telegram) Call(ctx context.Context, method string, params any, result a
 		Description string          `json:"description"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
-		return fmt.Errorf("telegram %s: %w", method, err)
+		return fmt.Errorf("telegram %s: %w: %v", method, ErrUnreadable, err)
 	}
 	if !resp.OK {
 		return fmt.Errorf("telegram %s: %s", method, resp.Description)
 	}
-	if result != nil {
-		return json.Unmarshal(resp.Result, result)
+	if result == nil {
+		return nil
+	}
+	if err := json.Unmarshal(resp.Result, result); err != nil {
+		return fmt.Errorf("telegram %s: %w: %v", method, ErrUnreadable, err)
 	}
 	return nil
 }

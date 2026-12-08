@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -264,5 +265,35 @@ func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	_, _ = tg.Send(context.Background(), m)
 	if strings.Contains(string((*got)[2].body), "inline_keyboard") {
 		t.Error("buttons without replies on")
+	}
+}
+
+// A response over the size cap used to be cut and then parsed, which fails
+// the same way on every retry. It is its own kind of error, so a caller can
+// tell "I cannot read this" from "the request failed".
+func TestAResponseOverTheCapIsUnreadableNotCutShort(t *testing.T) {
+	old := TelegramMaxResponse
+	TelegramMaxResponse = 64
+	big := `{"ok":true,"result":[{"update_id":1,"message":{"text":"` + strings.Repeat("x", 200) + `"}}]}`
+	s, _ := server(t, big)
+	err := (&Telegram{Token: "x", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	TelegramMaxResponse = old
+	if !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("a response over the cap = %v, want ErrUnreadable", err)
+	}
+}
+
+func TestOnlyAnAnswerThatCannotBeParsedIsUnreadable(t *testing.T) {
+	s, _ := server(t, "<html>gateway error page</html>")
+	err := (&Telegram{Token: "x", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("a body that is not JSON = %v, want ErrUnreadable", err)
+	}
+	// A refused request is a failure, not an unreadable answer: the caller
+	// must ask again rather than drop what is pending.
+	s2, _ := server(t, `{"ok":false,"description":"Conflict: terminated by other getUpdates request"}`)
+	err = (&Telegram{Token: "x", API: s2.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if err == nil || errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), "Conflict") {
+		t.Fatalf("an API error = %v, want a plain error naming the conflict", err)
 	}
 }
