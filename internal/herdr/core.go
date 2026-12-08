@@ -189,8 +189,12 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 	return nil
 }
 
+// Every hc call puts "--" before the address and what follows it. hc then
+// takes them as they are, however they begin: a reply of "-1" is text for
+// the agent, not a flag for hc.
+
 func (c *Core) Read(ctx context.Context, address string, lines int) (string, error) {
-	out, err := exec.CommandContext(ctx, c.bin(), "read", address, "--lines", strconv.Itoa(lines)).Output()
+	out, err := exec.CommandContext(ctx, c.bin(), "read", "--lines", strconv.Itoa(lines), "--", address).Output()
 	if err != nil {
 		return "", cmdErr("hc read", err)
 	}
@@ -211,9 +215,9 @@ func (c *Core) asPerson(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 func (c *Core) Send(ctx context.Context, address, text string, blocked bool) error {
-	args := []string{"send", address, text}
+	args := []string{"send", "--", address, text}
 	if blocked {
-		args = []string{"send", "--force", address, text}
+		args = []string{"send", "--force", "--", address, text}
 	}
 	if out, err := c.asPerson(ctx, args...).CombinedOutput(); err != nil {
 		return cmdErr("hc send", withOutput(err, out))
@@ -222,7 +226,7 @@ func (c *Core) Send(ctx context.Context, address, text string, blocked bool) err
 }
 
 func (c *Core) Keys(ctx context.Context, address string, keys []string) error {
-	args := append([]string{"keys", address}, keys...)
+	args := append([]string{"keys", "--", address}, keys...)
 	if out, err := c.asPerson(ctx, args...).CombinedOutput(); err != nil {
 		return cmdErr("hc keys", withOutput(err, out))
 	}

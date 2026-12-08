@@ -3,6 +3,10 @@ package herdr
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -90,5 +94,65 @@ func TestCoreTypesAsAPersonNotAsTheTerminalItRunsIn(t *testing.T) {
 	}
 	if !strings.Contains(env, "HC_SCOPE=keep-me") {
 		t.Error("other hc settings must be kept")
+	}
+}
+
+// fakeHC stands in for the hc binary: a script that records the arguments of
+// each call. calls returns them, one slice per call.
+func fakeHC(t *testing.T) (bin string, calls func() [][]string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin = filepath.Join(t.TempDir(), "hc")
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.calls\"\nprintf '<end>\\n' >> \"$0.calls\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, func() [][]string {
+		raw, err := os.ReadFile(bin + ".calls")
+		if err != nil {
+			t.Fatalf("the stand-in hc was never called: %v", err)
+		}
+		var out [][]string
+		var cur []string
+		for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+			if line == "<end>" {
+				out, cur = append(out, cur), nil
+				continue
+			}
+			cur = append(cur, line)
+		}
+		return out
+	}
+}
+
+// What a person writes in Telegram is text for the agent. Without "--", hc
+// reads a leading dash as one of its own flags: "-1" fails as an unknown
+// argument, and "--wait" or "--json" changes what hc does.
+func TestCoreGivesHCWhatAPersonWroteAsTextNotAsFlags(t *testing.T) {
+	bin, calls := fakeHC(t)
+	c := &Core{HC: bin}
+	ctx := context.Background()
+	if err := c.Send(ctx, "t7", "-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(ctx, "t7", "--wait", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Keys(ctx, "vps/t3", []string{"--json", "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(ctx, "t7", 5); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"send", "--", "t7", "-1"},
+		{"send", "--force", "--", "t7", "--wait"},
+		{"keys", "--", "vps/t3", "--json", "enter"},
+		{"read", "--lines", "5", "--", "t7"},
+	}
+	if got := calls(); !reflect.DeepEqual(got, want) {
+		t.Errorf("hc was called with\n%q\nwant\n%q", got, want)
 	}
 }
