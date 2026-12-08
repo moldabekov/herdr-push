@@ -38,8 +38,15 @@ var blocked = Message{
 }
 
 func TestHeadline(t *testing.T) {
-	if got := blocked.Headline(); got != "⚠️ api / 1 · claude-code needs permission" {
+	if got := blocked.Headline(); got != "⚠️ api / 1 (t7) · claude-code needs permission" {
 		t.Errorf("blocked = %q", got)
+	}
+	// Two machines can carry the same space and tab label. The address is what
+	// tells a prompt on a server from the same-named one on this computer.
+	remote := blocked
+	remote.Address = "vps/t3"
+	if got := remote.Headline(); got != "⚠️ api / 1 (vps/t3) · claude-code needs permission" {
+		t.Errorf("remote blocked = %q", got)
 	}
 	done := Message{Event: "done", Address: "t7"}
 	if got := done.Headline(); got != "✅ t7 · agent is done" {

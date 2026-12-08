@@ -271,10 +271,7 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 }
 
 func label(a herdr.Agent) string {
-	if a.Where != "" {
-		return a.Where + " · " + a.Name()
-	}
-	return a.Address + " · " + a.Name()
+	return notify.Place(a.Where, a.Address) + " · " + a.Name()
 }
 
 func tail(s string, n int) string {

@@ -34,16 +34,27 @@ type Message struct {
 	Time    string `json:"time"`
 }
 
-// Headline is the first line of a notification, e.g. "⚠️ api / 1 · claude-code needs you".
+// Place names where an agent runs: its space and tab, then its address.
+// The address is always shown because it carries the machine (vps/t3), and
+// two machines can have the same space and tab label.
+func Place(where, address string) string {
+	switch {
+	case where == "":
+		return address
+	case address == "":
+		return where
+	}
+	return where + " (" + address + ")"
+}
+
+// Headline is the first line of a notification, e.g.
+// "⚠️ api / 1 (vps/t3) · claude-code needs you".
 func (m Message) Headline() string {
 	name := m.App
 	if name == "" {
 		name = "agent"
 	}
-	where := m.Where
-	if where == "" {
-		where = m.Address
-	}
+	where := Place(m.Where, m.Address)
 	switch m.Event {
 	case "blocked":
 		need := "needs you"

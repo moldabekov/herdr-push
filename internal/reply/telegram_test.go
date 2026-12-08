@@ -156,7 +156,7 @@ func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
 		}
 		texts = append(texts, p["text"].(string))
 	}
-	want := []string{"📨 Sent to api / 1", "⌨️ Pressed esc", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⚠️ api / 1 · claude-code — blocked: Fix tests"}
+	want := []string{"📨 Sent to api / 1 (t7)", "⌨️ Pressed esc in api / 1 (t7)", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⚠️ api / 1 (t7) · claude-code — blocked: Fix tests"}
 	for i, w := range want {
 		if !strings.Contains(texts[i], w) {
 			t.Errorf("reply %d = %q, want it to contain %q", i, texts[i], w)
