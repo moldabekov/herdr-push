@@ -56,11 +56,12 @@ type Watcher struct {
 	Logf        func(format string, args ...any)
 	Now         func() time.Time
 
-	mu    sync.Mutex
-	state map[string]string    // agent key -> last state
-	last  map[string]time.Time // agent key + event -> last notification
-	seen  map[string]herdr.Agent
-	turn  map[string]time.Time // agent key -> when its current turn started
+	mu      sync.Mutex
+	state   map[string]string    // agent key -> last state
+	last    map[string]time.Time // agent key + event -> last notification
+	seen    map[string]herdr.Agent
+	turn    map[string]time.Time // agent key -> when its current turn started
+	resumed map[string]bool      // backend name -> its stream has restarted at least once
 }
 
 func busy(state string) bool { return state == "working" || state == "blocked" }
@@ -101,15 +102,35 @@ func (w *Watcher) Agents() []herdr.Agent {
 	return out
 }
 
+func (w *Watcher) init() {
+	if w.state == nil {
+		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
+		w.resumed = map[string]bool{}
+	}
+}
+
+// resume records that a backend's stream ended and starts again. Its next
+// snapshot then shows what changed while nothing was followed.
+func (w *Watcher) resume(backend string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.init()
+	w.resumed[backend] = true
+}
+
+// newQuestion reports whether a blocked agent asks something else than it did.
+func newQuestion(old, cur herdr.Agent) bool {
+	return old.State == "blocked" && cur.State == "blocked" && (old.Kind != cur.Kind || old.Msg != cur.Msg)
+}
+
 // Observe records an agent's state and reports the event to notify, if any.
 func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state == nil {
-		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
-	}
+	w.init()
 	key := a.Key()
 	prev, known := w.state[key]
+	before := w.seen[key]
 	w.state[key] = a.State
 	w.seen[key] = a
 	if !initial && busy(a.State) && !busy(prev) {
@@ -119,19 +140,27 @@ func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 	if !busy(a.State) {
 		delete(w.turn, key)
 	}
-	if initial || !known && a.State != "blocked" {
-		// A snapshot is not a change. An agent first seen mid-stream that is
-		// already blocked still waits for someone, so that one notifies.
+	// The first snapshot is not a change: it shows what is already on screen.
+	// A snapshot after the stream restarted is compared like any event, so
+	// what happened in between is told. An agent first seen while already
+	// blocked still waits for someone, so that one notifies.
+	firstLook := initial && !w.resumed[a.Source]
+	if firstLook || !known && a.State != "blocked" {
 		return ""
 	}
 	ev := Event(prev, a.State)
+	if ev == "" && newQuestion(before, a) {
+		ev = "blocked"
+	}
 	if ev == "" {
 		return ""
 	}
 	if ev == "done" && timed && w.now().Sub(started) < w.MinWorking {
 		return "" // a quick turn: the person likely saw the answer come
 	}
-	if t, ok := w.last[key+" "+ev]; ok && w.now().Sub(t) < w.Cooldown {
+	// Every prompt is a question nobody has answered yet, so the cooldown
+	// never holds one back. It quiets repeated done and error only.
+	if t, ok := w.last[key+" "+ev]; ok && ev != "blocked" && w.now().Sub(t) < w.Cooldown {
 		return ""
 	}
 	w.last[key+" "+ev] = w.now()
@@ -198,6 +227,7 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 		if w.now().Sub(started) > time.Minute {
 			backoff = time.Second
 		}
+		w.resume(b.Name())
 		w.logf("%s: %v; reconnecting in %s", b.Name(), err, backoff)
 		select {
 		case <-ctx.Done():
