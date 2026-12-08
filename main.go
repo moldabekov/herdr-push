@@ -187,7 +187,7 @@ func run(path string) error {
 				Logf:         log.Printf,
 				Agents:       w.Agents,
 				Lookup: func(key string) (herdr.Backend, herdr.Agent, bool) {
-					a, ok := w.Agent(key)
+					a, _, ok := w.Agent(key)
 					if !ok {
 						return nil, a, false
 					}
@@ -195,12 +195,12 @@ func run(path string) error {
 					return b, a, ok
 				},
 			}
-			w.OnSent = func(sent notify.Notifier, s notify.Sent, a herdr.Agent) {
-				if sent != bot || s.ID == "" {
+			w.OnSent = func(d watch.Delivery) {
+				if d.Notifier != bot || d.Sent.ID == "" {
 					return
 				}
-				if id, err := strconv.ParseInt(s.ID, 10, 64); err == nil {
-					replies.Remember(id, a.Key())
+				if id, err := strconv.ParseInt(d.Sent.ID, 10, 64); err == nil {
+					replies.Remember(id, d.Agent.Key())
 				}
 			}
 		}

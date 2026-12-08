@@ -42,8 +42,18 @@ type Target struct {
 	Wants    func(event string) bool
 }
 
-// Sent is called after a delivery, so a reply can be matched to its agent.
-type SentFunc func(n notify.Notifier, s notify.Sent, a herdr.Agent)
+// Delivery is one notification that reached one service.
+type Delivery struct {
+	Notifier notify.Notifier
+	Sent     notify.Sent
+	Agent    herdr.Agent
+	Message  notify.Message // what was shown, with the screen as it was read
+	Rev      uint64         // the agent's revision when the event was seen
+}
+
+// SentFunc is called after a delivery, so a reply can be matched to the agent
+// and to the prompt the notification showed.
+type SentFunc func(d Delivery)
 
 // Watcher follows backends and notifies targets.
 type Watcher struct {
@@ -62,6 +72,7 @@ type Watcher struct {
 	seen    map[string]herdr.Agent
 	turn    map[string]time.Time // agent key -> when its current turn started
 	resumed map[string]bool      // backend name -> its stream has restarted at least once
+	rev     map[string]uint64    // agent key -> revision, see Agent
 }
 
 func busy(state string) bool { return state == "working" || state == "blocked" }
@@ -81,12 +92,17 @@ func (w *Watcher) now() time.Time {
 	return time.Now()
 }
 
-// Agent returns the last known state of an agent.
-func (w *Watcher) Agent(key string) (herdr.Agent, bool) {
+// Agent returns the last known state of an agent and its revision.
+//
+// The revision names one status of that agent. It changes whenever the state,
+// the kind or the message does, and after the stream restarted, when what
+// happened in between is unknown. Two prompts of one agent thus never share a
+// revision, even when both read "blocked".
+func (w *Watcher) Agent(key string) (herdr.Agent, uint64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	a, ok := w.seen[key]
-	return a, ok
+	return a, w.rev[key], ok
 }
 
 // Agents returns every agent with a status.
@@ -105,7 +121,7 @@ func (w *Watcher) Agents() []herdr.Agent {
 func (w *Watcher) init() {
 	if w.state == nil {
 		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
-		w.resumed = map[string]bool{}
+		w.resumed, w.rev = map[string]bool{}, map[string]uint64{}
 	}
 }
 
@@ -123,11 +139,33 @@ func newQuestion(old, cur herdr.Agent) bool {
 	return old.State == "blocked" && cur.State == "blocked" && (old.Kind != cur.Kind || old.Msg != cur.Msg)
 }
 
+// sameStatus reports whether two observations of an agent say the same thing.
+func sameStatus(old, cur herdr.Agent) bool {
+	return old.State == cur.State && old.Kind == cur.Kind && old.Msg == cur.Msg
+}
+
 // Observe records an agent's state and reports the event to notify, if any.
 func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
+	ev, _ := w.observe(a, initial)
+	return ev
+}
+
+// observe is Observe that also returns the agent's revision as of this
+// observation.
+func (w *Watcher) observe(a herdr.Agent, initial bool) (string, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.init()
+	key := a.Key()
+	before, known := w.seen[key]
+	if !known || !sameStatus(before, a) || initial && w.resumed[a.Source] {
+		w.rev[key]++
+	}
+	return w.event(a, initial), w.rev[key]
+}
+
+// event records the observation and decides what to tell. w.mu is held.
+func (w *Watcher) event(a herdr.Agent, initial bool) string {
 	key := a.Key()
 	prev, known := w.state[key]
 	before := w.seen[key]
@@ -168,8 +206,8 @@ func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 }
 
 // Notify builds the message for an event and sends it to every target that
-// wants it.
-func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) {
+// wants it. rev is the agent's revision when the event was seen.
+func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string, rev uint64) {
 	m := notify.Message{
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
@@ -194,7 +232,7 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		}
 		w.logf("%s: %s %s (%s)", t.Notifier.Name(), event, a.Key(), m.Where)
 		if w.OnSent != nil {
-			w.OnSent(t.Notifier, s, a)
+			w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
 		}
 	}
 }
@@ -217,8 +255,8 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 	for ctx.Err() == nil {
 		started := w.now()
 		err := b.Watch(ctx, func(a herdr.Agent, initial bool) {
-			if ev := w.Observe(a, initial); ev != "" {
-				go w.Notify(ctx, b, a, ev)
+			if ev, rev := w.observe(a, initial); ev != "" {
+				go w.Notify(ctx, b, a, ev, rev)
 			}
 		})
 		if ctx.Err() != nil {

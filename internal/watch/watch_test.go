@@ -3,7 +3,9 @@ package watch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -187,6 +189,86 @@ func TestAPromptThatAppearedWhileReconnectingIsAnnounced(t *testing.T) {
 	}
 }
 
+// A revision names one status of one agent. A reply made for an older
+// status must be told apart from one made for the current status, even when
+// both are "blocked".
+func TestTheRevisionChangesWithTheStatusAndOnlyWithIt(t *testing.T) {
+	w := &Watcher{}
+	rev := func() uint64 {
+		_, r, ok := w.Agent("core/t1")
+		if !ok {
+			t.Fatal("the agent is not known")
+		}
+		return r
+	}
+	w.Observe(agent("t1", "working"), true)
+	working := rev()
+	w.Observe(agent("t1", "working"), false)
+	if rev() != working {
+		t.Error("the same status reported again changed the revision")
+	}
+	first := agent("t1", "blocked")
+	first.Msg = "Run ls?"
+	w.Observe(first, false)
+	asked := rev()
+	if asked == working {
+		t.Error("going from working to blocked kept the revision")
+	}
+	renamed := first
+	renamed.Title = "A new title"
+	w.Observe(renamed, false)
+	if rev() != asked {
+		t.Error("a new title changed the revision: the prompt is the same")
+	}
+	second := first
+	second.Msg = "Run rm -rf build?"
+	w.Observe(second, false)
+	if rev() == asked {
+		t.Error("a different question kept the revision of the first")
+	}
+}
+
+// After the stream restarted nobody knows what happened in between: an agent
+// that still waits may ask something new that reads the same. Its revision
+// changes, so nothing made for the earlier prompt can answer this one.
+func TestAReconnectChangesTheRevisionOfAnAgentThatStillWaits(t *testing.T) {
+	w := &Watcher{}
+	w.Observe(agent("t1", "blocked"), true)
+	_, before, _ := w.Agent("core/t1")
+	w.resume("core")
+	if ev := w.Observe(agent("t1", "blocked"), true); ev != "" {
+		t.Errorf("the same prompt after a reconnect notified %q", ev)
+	}
+	if _, after, _ := w.Agent("core/t1"); after == before {
+		t.Error("the revision survived a reconnect")
+	}
+}
+
+// The revision is taken when the status is seen, not when the notification
+// goes out: the screen is read in between, and the agent may have moved on.
+func TestANotificationCarriesTheRevisionOfTheStatusItTells(t *testing.T) {
+	b := &scriptedBackend{runs: [][]observation{{{agent("t1", "working"), true}, {agent("t1", "blocked"), false}}}}
+	got := make(chan Delivery, 1)
+	w := &Watcher{
+		Backends: []herdr.Backend{b},
+		Targets:  []Target{{Notifier: &fakeNotifier{name: "all"}, Wants: func(string) bool { return true }}},
+		OnSent:   func(d Delivery) { got <- d },
+		Logf:     func(string, ...any) {},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go w.Run(ctx)
+	select {
+	case d := <-got:
+		_, rev, _ := w.Agent("core/t1")
+		if d.Rev == 0 || d.Rev != rev {
+			t.Errorf("the delivery has revision %d, the agent %d", d.Rev, rev)
+		}
+	case <-ctx.Done():
+		t.Fatal("nothing was delivered")
+	}
+}
+
 type fakeBackend struct{ screen string }
 
 func (f *fakeBackend) Name() string                                { return "core" }
@@ -221,22 +303,28 @@ func TestNotifySendsToTheTargetsThatWantTheEvent(t *testing.T) {
 			{Notifier: all, Wants: func(string) bool { return true }},
 			{Notifier: blockedOnly, Wants: func(ev string) bool { return ev == "blocked" }},
 		},
-		OnSent: func(n notify.Notifier, s notify.Sent, a herdr.Agent) {
-			sent = append(sent, n.Name()+":"+s.ID+":"+a.Key())
+		OnSent: func(d Delivery) {
+			sent = append(sent, fmt.Sprintf("%s:%s:%s:rev%d:%s", d.Notifier.Name(), d.Sent.ID, d.Agent.Key(), d.Rev, d.Message.Event))
+			if d.Message.Screen != "Allow?\n1. Yes" {
+				t.Errorf("the delivery lost the screen it showed: %q", d.Message.Screen)
+			}
 		},
 		Logf: func(string, ...any) {},
 	}
 	b := &fakeBackend{screen: "Allow?\n1. Yes"}
-	w.Notify(context.Background(), b, agent("t1", "done"), "done")
-	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked")
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 4)
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 5)
 	if len(all.got) != 2 || len(blockedOnly.got) != 1 || blockedOnly.got[0].Event != "blocked" {
 		t.Fatalf("all got %d, blocked-only got %+v", len(all.got), blockedOnly.got)
 	}
 	if all.got[0].Screen != "Allow?\n1. Yes" || all.got[0].Where != "api / 1" {
 		t.Errorf("message = %+v", all.got[0])
 	}
-	if len(sent) != 3 || sent[0] != "all:42:core/t1" {
-		t.Errorf("OnSent calls = %v", sent)
+	// A reply is matched to the prompt a notification showed, so each
+	// delivery carries the agent's revision at that moment.
+	want := []string{"all:42:core/t1:rev4:done", "all:42:core/t1:rev5:blocked", "blocked:42:core/t1:rev5:blocked"}
+	if strings.Join(sent, " ") != strings.Join(want, " ") {
+		t.Errorf("OnSent calls = %v, want %v", sent, want)
 	}
 }
 
