@@ -181,10 +181,11 @@ func run(path string) error {
 		if n.Reply {
 			bot := nt.(*notify.Telegram)
 			replies = &reply.Telegram{
-				Bot:         bot,
-				ScreenLines: *c.ScreenLines,
-				Logf:        log.Printf,
-				Agents:      w.Agents,
+				Bot:          bot,
+				AllowedUsers: n.Users,
+				ScreenLines:  *c.ScreenLines,
+				Logf:         log.Printf,
+				Agents:       w.Agents,
 				Lookup: func(key string) (herdr.Backend, herdr.Agent, bool) {
 					a, ok := w.Agent(key)
 					if !ok {

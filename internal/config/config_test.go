@@ -75,3 +75,39 @@ func TestTheSampleLoadsOnceAServiceIsUncommented(t *testing.T) {
 		t.Errorf("notify = %+v", c.Notify)
 	}
 }
+
+const telegramReply = "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nreply = true\n"
+
+// Replies are a keyboard for the person's machines. In a group the chat id
+// lets everyone in, so the config must name who may answer.
+func TestRepliesInAGroupNeedAListOfUsers(t *testing.T) {
+	if _, err := Load(write(t, telegramReply+"chat_id = \"-100500\"\n")); err == nil || !strings.Contains(err.Error(), "allowed_users") {
+		t.Errorf("a group chat without allowed_users: err = %v", err)
+	}
+	if _, err := Load(write(t, telegramReply+"chat_id = \"@mychannel\"\n")); err == nil || !strings.Contains(err.Error(), "allowed_users") {
+		t.Errorf("a chat named by username without allowed_users: err = %v", err)
+	}
+	c, err := Load(write(t, telegramReply+"chat_id = \"-100500\"\nallowed_users = [\"42\", \"43\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Notify[0].Users; len(got) != 2 || got[0] != 42 || got[1] != 43 {
+		t.Errorf("users = %v, want 42 and 43", got)
+	}
+	// A private chat needs no list: its id is the one person's id.
+	if _, err := Load(write(t, telegramReply+"chat_id = \"123\"\n")); err != nil {
+		t.Errorf("a private chat: %v", err)
+	}
+}
+
+func TestAllowedUsersMistakesAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"is not a Telegram user id": telegramReply + "chat_id = \"123\"\nallowed_users = [\"alice\"]\n",
+		"needs reply = true":        "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nallowed_users = [\"42\"]\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}

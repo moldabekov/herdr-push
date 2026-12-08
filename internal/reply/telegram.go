@@ -20,13 +20,18 @@ import (
 type Lookup func(key string) (herdr.Backend, herdr.Agent, bool)
 
 // Telegram receives messages from one chat through long polling. Only that
-// chat is listened to; messages from anywhere else are dropped unread.
+// chat and the people allowed in it are listened to; anything else is
+// dropped unread.
 type Telegram struct {
 	Bot         *notify.Telegram
 	Lookup      Lookup
 	Agents      func() []herdr.Agent
 	ScreenLines int
 	Logf        func(format string, args ...any)
+	// AllowedUsers lists the Telegram user ids that may answer. Empty means
+	// the chat is a private one: the only sender there is the person whose
+	// id is the chat id.
+	AllowedUsers []int64
 
 	mu      sync.Mutex
 	targets map[int64]string // notification message id -> agent key
@@ -67,7 +72,13 @@ type update struct {
 type callback struct {
 	ID      string   `json:"id"`
 	Data    string   `json:"data"`
+	From    *sender  `json:"from"`
 	Message *message `json:"message"`
+}
+
+// sender is the user or chat a message or tap comes from.
+type sender struct {
+	ID int64 `json:"id"`
 }
 
 type message struct {
@@ -75,6 +86,10 @@ type message struct {
 	Chat      struct {
 		ID int64 `json:"id"`
 	} `json:"chat"`
+	From *sender `json:"from"`
+	// SenderChat is set when a message is posted in the name of a chat (an
+	// anonymous group admin, a channel) rather than a person.
+	SenderChat     *sender  `json:"sender_chat"`
 	Text           string   `json:"text"`
 	ReplyToMessage *message `json:"reply_to_message"`
 }
@@ -145,12 +160,34 @@ func (t *Telegram) Run(ctx context.Context) {
 	}
 }
 
-// dispatch hands one update to its handler when it comes from the configured chat.
-func (t *Telegram) dispatch(ctx context.Context, u update) {
-	if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
-		t.handle(ctx, u.Message)
+// allowed reports whether a message or tap in chat, from a sender, may act.
+//
+// The chat id says where something was posted, not who wrote it, so the
+// sender is checked too. With AllowedUsers the sender must be listed. Without,
+// the chat must be a private one, where the sender's id is the chat's id.
+// What is posted in the name of a chat has no person behind it to check.
+func (t *Telegram) allowed(chat int64, from, senderChat *sender) bool {
+	if strconv.FormatInt(chat, 10) != t.Bot.ChatID || from == nil || senderChat != nil {
+		return false
 	}
-	if c := u.CallbackQuery; c != nil && c.Message != nil && strconv.FormatInt(c.Message.Chat.ID, 10) == t.Bot.ChatID {
+	if len(t.AllowedUsers) == 0 {
+		return from.ID == chat
+	}
+	for _, id := range t.AllowedUsers {
+		if id == from.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatch hands one update to its handler when its sender may act.
+// Everything else is dropped unread.
+func (t *Telegram) dispatch(ctx context.Context, u update) {
+	if m := u.Message; m != nil && t.allowed(m.Chat.ID, m.From, m.SenderChat) {
+		t.handle(ctx, m)
+	}
+	if c := u.CallbackQuery; c != nil && c.Message != nil && t.allowed(c.Message.Chat.ID, c.From, nil) {
 		t.tap(ctx, c)
 	}
 }

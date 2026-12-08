@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -46,6 +47,10 @@ type Notify struct {
 	Token  string `toml:"token"`
 	ChatID string `toml:"chat_id"`
 	Reply  bool   `toml:"reply"` // answer agents by replying to a notification
+	// AllowedUsers lists the Telegram user ids that may answer. A group chat
+	// needs it; a private chat does not. Users holds them once checked.
+	AllowedUsers []string `toml:"allowed_users"`
+	Users        []int64  `toml:"-"`
 
 	// discord, slack, webhook
 	URL     string            `toml:"url"`
@@ -184,15 +189,43 @@ func (c *Config) check() error {
 				return fmt.Errorf("notify %d (%s): %s is required", i+1, n.Type, k)
 			}
 		}
+		if err := n.checkReply(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
 		if n.Reply {
-			if n.Type != "telegram" {
-				return fmt.Errorf("notify %d (%s): reply is only supported for telegram", i+1, n.Type)
-			}
 			replies++
 		}
 	}
 	if replies > 1 {
 		return errors.New("reply = true can be set on one telegram service only")
+	}
+	return nil
+}
+
+// checkReply checks the settings that decide who may answer agents.
+func (n *Notify) checkReply() error {
+	if !n.Reply {
+		if len(n.AllowedUsers) > 0 {
+			return errors.New("allowed_users needs reply = true")
+		}
+		return nil
+	}
+	if n.Type != "telegram" {
+		return errors.New("reply is only supported for telegram")
+	}
+	n.Users = nil
+	for _, u := range n.AllowedUsers {
+		id, err := strconv.ParseInt(strings.TrimSpace(u), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("allowed_users: %q is not a Telegram user id (a positive number)", u)
+		}
+		n.Users = append(n.Users, id)
+	}
+	// A private chat's id is a positive number: the id of the one person in
+	// it. Anything else is a group or a channel, where the chat id lets in
+	// everyone who can post there.
+	if id, err := strconv.ParseInt(n.ChatID, 10, 64); (err != nil || id <= 0) && len(n.Users) == 0 {
+		return errors.New("reply in a group needs allowed_users: the Telegram user ids that may answer agents")
 	}
 	return nil
 }

@@ -96,8 +96,17 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// msg is a message in a private chat: there the sender's id is the chat's id.
 func msg(id int64, chat int64, text string, replyTo int64) map[string]any {
+	return msgFrom(id, chat, chat, text, replyTo)
+}
+
+// msgFrom is a message from one user in any chat. from 0 leaves the sender out.
+func msgFrom(id, chat, from int64, text string, replyTo int64) map[string]any {
 	m := map[string]any{"message_id": id, "chat": map[string]any{"id": chat}, "text": text}
+	if from != 0 {
+		m["from"] = map[string]any{"id": from, "is_bot": false, "first_name": "P"}
+	}
 	if replyTo != 0 {
 		m["reply_to_message"] = map[string]any{"message_id": replyTo, "chat": map[string]any{"id": chat}}
 	}
@@ -291,11 +300,100 @@ func TestRememberForgetsTheOldest(t *testing.T) {
 	}
 }
 
+// tap is a button press in a private chat, by the person the chat belongs to.
 func tap(id int64, chat int64, data string, note int64) map[string]any {
+	return tapFrom(id, chat, chat, data, note)
+}
+
+func tapFrom(id, chat, from int64, data string, note int64) map[string]any {
 	return map[string]any{"update_id": id, "callback_query": map[string]any{
 		"id": "cb" + string(rune('0'+id%10)), "data": data,
+		"from":    map[string]any{"id": from, "is_bot": false, "first_name": "P"},
 		"message": map[string]any{"message_id": note, "chat": map[string]any{"id": chat}},
 	}}
+}
+
+// A chat id says where a message was posted, not who wrote it. In a group
+// everyone posts in the same chat, so the sender is what must be checked.
+func TestOnlyAnAllowedPersonCanAnswerInAGroup(t *testing.T) {
+	const group, owner, guest = -100500, 42, 43
+	anonymous := msgFrom(13, group, owner, "from the owner's id, but sent as the group", 77)
+	anonymous["message"].(map[string]any)["sender_chat"] = map[string]any{"id": group, "type": "supergroup"}
+	bot := &fakeBot{updates: [][]map[string]any{{
+		msgFrom(10, group, guest, "guest text", 77),
+		msgFrom(11, group, 0, "no sender", 77),
+		tapFrom(12, group, guest, "key:esc", 77),
+		anonymous,
+		msgFrom(14, group, owner, "owner text", 77),
+		tapFrom(15, group, owner, "key:esc", 77),
+	}}}
+	s := httptest.NewServer(bot)
+	defer s.Close()
+	backend := &fakeBackend{}
+	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: "working"}
+	r := &Telegram{
+		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL},
+		AllowedUsers: []int64{owner},
+		Lookup:       func(string) (herdr.Backend, herdr.Agent, bool) { return backend, agent, true },
+		Agents:       func() []herdr.Agent { return nil },
+		Logf:         func(string, ...any) {},
+	}
+	r.Remember(77, agent.Key())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+	answered := func() int {
+		bot.mu.Lock()
+		defer bot.mu.Unlock()
+		n := 0
+		for _, c := range bot.calls {
+			if c.method == "answerCallbackQuery" {
+				n++
+			}
+		}
+		return n
+	}
+	waitUntil(t, ctx, "the owner's tap to be answered", func() bool { return answered() >= 1 })
+	cancel()
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if got := strings.Join(backend.sends, "|"); got != "t7: owner text" {
+		t.Errorf("sends = %q, want only the owner's text", got)
+	}
+	if answered() != 1 {
+		t.Errorf("%d taps were answered, want only the owner's", answered())
+	}
+}
+
+// With no list of users the chat must be a private one, where the only
+// sender is the person the chat belongs to.
+func TestInAPrivateChatTheSenderMustBeThePersonItBelongsTo(t *testing.T) {
+	bot := &fakeBot{updates: [][]map[string]any{{
+		msgFrom(10, 123, 0, "no sender", 77),
+		msgFrom(11, 123, 999, "someone else's id", 77),
+		msgFrom(12, 123, 123, "the person", 77),
+	}}}
+	s := httptest.NewServer(bot)
+	defer s.Close()
+	backend := &fakeBackend{}
+	agent := herdr.Agent{Source: "core", Address: "t7", App: "claude-code", State: "working"}
+	r := &Telegram{
+		Bot:    &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Lookup: func(string) (herdr.Backend, herdr.Agent, bool) { return backend, agent, true },
+		Agents: func() []herdr.Agent { return nil },
+		Logf:   func(string, ...any) {},
+	}
+	r.Remember(77, agent.Key())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+	waitUntil(t, ctx, "the person's message", func() bool { return len(bot.texts()) >= 1 })
+	cancel()
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if got := strings.Join(backend.sends, "|"); got != "t7: the person" {
+		t.Errorf("sends = %q, want only the person's text", got)
+	}
 }
 
 func TestButtonsPressKeysOnlyWhileTheAgentWaits(t *testing.T) {
