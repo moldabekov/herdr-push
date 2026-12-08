@@ -164,6 +164,18 @@ func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
 	}
 }
 
+// A program names its own state (OSC 7501), so the state is as untrusted as a
+// title: it must not reach Telegram as markup.
+func TestAgentsListEscapesTheStateAProgramReports(t *testing.T) {
+	r := &Telegram{Agents: func() []herdr.Agent {
+		return []herdr.Agent{{Source: "core", Address: "t7", App: "tool", State: `<a href="https://example.com">idle</a>`}}
+	}}
+	got := r.list()
+	if strings.Contains(got, "<a ") || !strings.Contains(got, "&lt;a href=") {
+		t.Errorf("list = %q, want the state escaped", got)
+	}
+}
+
 func TestRememberForgetsTheOldest(t *testing.T) {
 	r := &Telegram{}
 	for i := int64(0); i < keepTargets+5; i++ {

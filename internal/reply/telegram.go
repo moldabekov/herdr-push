@@ -301,7 +301,7 @@ func (t *Telegram) list() string {
 	icon := map[string]string{"blocked": "⚠️", "error": "❌", "working": "⏳", "done": "✅", "idle": "💤"}
 	var b strings.Builder
 	for _, a := range agents {
-		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), a.State)
+		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), html.EscapeString(a.State))
 		if a.Title != "" {
 			b.WriteString(": " + html.EscapeString(a.Title))
 		}
