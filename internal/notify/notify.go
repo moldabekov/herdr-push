@@ -254,11 +254,21 @@ func (t *Telegram) Text(m Message, reply bool) string {
 	if m.Screen != "" {
 		b.WriteString("\n<pre>" + html.EscapeString(keepTail(m.Screen, 3000)) + "</pre>")
 	}
-	if reply && m.Event != "test" {
-		b.WriteString("\n<i>Reply to answer · /keys esc · /read</i>")
+	switch {
+	case !reply || m.Event == "test":
+	case m.Event == "blocked":
+		b.WriteString("\n<i>" + hintPrompt + "</i>")
+	default:
+		b.WriteString("\n<i>" + hintOther + "</i>")
 	}
 	return b.String()
 }
+
+// The line under a notification that says how to answer it.
+const (
+	hintPrompt = "Tap a choice or reply with its number · /type your text · /keys esc · /read"
+	hintOther  = "Reply to send it a message · /keys esc · /read"
+)
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
 func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (int64, error) {
@@ -289,18 +299,34 @@ func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int
 	return res.MessageID, nil
 }
 
-// Buttons for a blocked agent: one per numbered option on its screen (or 1
-// and 2 when none can be read), then Esc and Read. A tap presses that key.
-func Buttons(m Message) [][]Button {
-	opts := Options(m.Screen)
-	if len(opts) == 0 {
-		opts = []Option{{Key: "1", Label: "1"}, {Key: "2", Label: "2"}}
+// MinPromptLines is how many lines of a screen that shows a prompt are read
+// at least: enough for the question and all its choices.
+const MinPromptLines = 30
+
+// PromptLines is how many lines to read of a screen that shows a prompt, for
+// a screen_lines setting. Zero means reading is off, and it stays off.
+func PromptLines(configured int) int {
+	if configured <= 0 {
+		return 0
 	}
+	return max(configured, MinPromptLines)
+}
+
+// Buttons for a blocked agent: one per numbered option read from its screen,
+// then Esc, and Read when the message shows a screen. A tap presses that key.
+//
+// A choice that could not be read gets no button: a person must see what a
+// key means before pressing it.
+func Buttons(m Message) [][]Button {
 	var rows [][]Button
-	for _, o := range opts {
+	for _, o := range Options(m.Screen) {
 		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key}})
 	}
-	return append(rows, []Button{{Text: "⎋ Esc", Data: "key:esc"}, {Text: "📄 Read", Data: "read"}})
+	last := []Button{{Text: "⎋ Esc", Data: "key:esc"}}
+	if m.Screen != "" {
+		last = append(last, Button{Text: "📄 Read", Data: "read"})
+	}
+	return append(rows, last)
 }
 
 // Option is one numbered choice an agent offers, such as "1. Yes".

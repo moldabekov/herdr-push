@@ -75,7 +75,7 @@ func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 	if body["chat_id"] != "123" || body["parse_mode"] != "HTML" {
 		t.Errorf("body = %v", body)
 	}
-	for _, want := range []string{"Fix &lt;tests&gt;", "<pre>Allow?\n1. Yes\n2. No</pre>", "Reply to answer"} {
+	for _, want := range []string{"Fix &lt;tests&gt;", "<pre>Allow?\n1. Yes\n2. No</pre>", "reply with its number", "/type"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("text %q lacks %q", text, want)
 		}
@@ -295,5 +295,66 @@ func TestOnlyAnAnswerThatCannotBeParsedIsUnreadable(t *testing.T) {
 	err = (&Telegram{Token: "x", API: s2.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
 	if err == nil || errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), "Conflict") {
 		t.Fatalf("an API error = %v, want a plain error naming the conflict", err)
+	}
+}
+
+// keyboard returns the buttons of the n-th captured sendMessage.
+func keyboard(t *testing.T, got *[]captured, n int) [][]Button {
+	t.Helper()
+	var b struct {
+		ReplyMarkup struct {
+			Keyboard [][]Button `json:"inline_keyboard"`
+		} `json:"reply_markup"`
+	}
+	if err := json.Unmarshal((*got)[n].body, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b.ReplyMarkup.Keyboard
+}
+
+// A button that presses 1 or 2 without saying what 1 or 2 means is a blind
+// answer to a prompt. A choice gets a button only when it was read.
+func TestThereIsNoButtonForAChoiceThatWasNotRead(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true}
+	m := blocked
+	m.Screen = "Do you want to make this edit to main.go?"
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	kb := keyboard(t, got, 0)
+	if len(kb) != 1 || len(kb[0]) != 2 || kb[0][0].Data != "key:esc" || kb[0][1].Data != "read" {
+		t.Errorf("keyboard = %+v, want only Esc and Read", kb)
+	}
+	// With no screen in the message there is nothing a Read button adds to.
+	m.Screen = ""
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	kb = keyboard(t, got, 1)
+	if len(kb) != 1 || len(kb[0]) != 1 || kb[0][0].Data != "key:esc" {
+		t.Errorf("keyboard without a screen = %+v, want only Esc", kb)
+	}
+}
+
+func TestTheHintSaysHowToAnswerWhatTheAgentDoes(t *testing.T) {
+	tg := &Telegram{}
+	done := blocked
+	done.Event = "done"
+	if got := tg.Text(done, true); !strings.Contains(got, "Reply to send it a message") || strings.Contains(got, "/type") {
+		t.Errorf("a done message's hint: %q", got)
+	}
+	if got := tg.Text(blocked, false); strings.Contains(got, "<i>") {
+		t.Errorf("a hint without replies on: %q", got)
+	}
+}
+
+// A prompt with its choices is often taller than the few lines a person
+// wants of a finished turn. Reading stays off when it is off.
+func TestPromptLines(t *testing.T) {
+	for configured, want := range map[int]int{0: 0, 8: 30, 30: 30, 50: 50} {
+		if got := PromptLines(configured); got != want {
+			t.Errorf("PromptLines(%d) = %d, want %d", configured, got, want)
+		}
 	}
 }

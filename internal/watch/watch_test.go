@@ -269,13 +269,69 @@ func TestANotificationCarriesTheRevisionOfTheStatusItTells(t *testing.T) {
 	}
 }
 
-type fakeBackend struct{ screen string }
+type fakeBackend struct {
+	screen  string
+	readErr error
+	mu      sync.Mutex
+	read    []int // the number of lines each Read asked for
+}
 
 func (f *fakeBackend) Name() string                                { return "core" }
 func (f *fakeBackend) Available(context.Context) bool              { return true }
 func (f *fakeBackend) Watch(context.Context, herdr.Observer) error { return nil }
-func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
-	return f.screen, nil
+func (f *fakeBackend) Read(_ context.Context, _ string, lines int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read = append(f.read, lines)
+	return f.screen, f.readErr
+}
+
+// A screen that cannot be read must not hold the notification back, and
+// must not pass unnoticed either. What came with the error is not sent: it
+// may be half a screen.
+func TestAScreenThatCannotBeReadIsLoggedAndLeftOut(t *testing.T) {
+	n := &fakeNotifier{name: "all"}
+	var logged []string
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets:     []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:        func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+	}
+	b := &fakeBackend{screen: "half a scr", readErr: errors.New("hc read: timed out")}
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	if len(n.got) != 1 || n.got[0].Screen != "" {
+		t.Fatalf("sent %+v, want one notification without a screen", n.got)
+	}
+	if all := strings.Join(logged, "\n"); !strings.Contains(all, "hc read: timed out") || !strings.Contains(all, "core/t1") {
+		t.Errorf("log = %q, want the read error and the agent", all)
+	}
+}
+
+// The choices of a prompt must be on the excerpt, or a person answers
+// without having seen them. screen_lines sets how much of a finished turn is
+// sent; a prompt gets at least notify.MinPromptLines.
+func TestAPromptIsReadTallEnoughToShowItsChoices(t *testing.T) {
+	n := &fakeNotifier{name: "all"}
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets:     []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:        func(string, ...any) {},
+	}
+	b := &fakeBackend{screen: "x"}
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 1)
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 2)
+	if len(b.read) != 2 || b.read[0] != 5 || b.read[1] != 30 {
+		t.Errorf("lines read = %v, want 5 for done and 30 for blocked", b.read)
+	}
+	// screen_lines = 0 means no screen leaves the machine, prompt or not.
+	w.ScreenLines = 0
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 3)
+	if len(b.read) != 2 {
+		t.Errorf("a screen was read with screen_lines = 0: %v", b.read)
+	}
+	if got := n.got[2].Screen; got != "" {
+		t.Errorf("a screen was sent with screen_lines = 0: %q", got)
+	}
 }
 func (f *fakeBackend) Send(context.Context, string, string, bool) error { return nil }
 func (f *fakeBackend) Keys(context.Context, string, []string) error     { return nil }

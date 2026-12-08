@@ -212,12 +212,19 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 	}
-	if w.ScreenLines > 0 && b != nil {
+	lines := w.ScreenLines
+	if event == "blocked" {
+		lines = notify.PromptLines(lines) // the choices must be on it
+	}
+	if lines > 0 && b != nil {
 		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if screen, err := b.Read(rctx, a.Address, w.ScreenLines); err == nil {
+		screen, err := b.Read(rctx, a.Address, lines)
+		cancel()
+		if err != nil {
+			w.logf("%s: could not read the screen of %s: %v", b.Name(), a.Key(), err)
+		} else {
 			m.Screen = screen
 		}
-		cancel()
 	}
 	for _, t := range w.Targets {
 		if !t.Wants(event) {
