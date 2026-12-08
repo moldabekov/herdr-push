@@ -278,6 +278,24 @@ func (g *rig) asks(screen string) int64 {
 	return id
 }
 
+// loseStream makes the watcher lose the stream of the backend once, as when
+// herdr-core restarts. It returns once the watcher has noticed.
+func (g *rig) loseStream() {
+	g.t.Helper()
+	_, before, _ := g.w.Agent("core/t7")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g.w.Backends = []herdr.Backend{g.backend} // its Watch returns at once: the stream is gone
+	done := make(chan struct{})
+	go func() { g.w.Run(ctx); close(done) }()
+	waitUntil(g.t, ctx, "the watcher to notice the lost stream", func() bool {
+		_, now, _ := g.w.Agent("core/t7")
+		return now != before
+	})
+	cancel()
+	<-done
+}
+
 // do hands updates to the reply side one after the other, as Run does.
 func (g *rig) do(updates ...map[string]any) {
 	g.t.Helper()
@@ -478,13 +496,13 @@ func TestATypedNumberIsTheChoiceWithThatNumber(t *testing.T) {
 	}
 }
 
-// After the stream restarted nobody knows what the agent did in between, so
-// its earlier messages answer nothing. Read is the way back: it shows the
+// After the stream to herdr was lost nobody knows what the agent did in
+// between, so its earlier messages answer nothing. Read is the way back: it shows the
 // prompt as it is, and its message answers.
 func TestAfterAReconnectReadMakesAPromptAnswerableAgain(t *testing.T) {
 	g := newRig(t)
 	note := g.asks(askLs)
-	g.w.Observe(t7("blocked"), true) // the agent as the new snapshot shows it
+	g.loseStream()
 	g.do(msg(1, 123, "/keys 1", note))
 	if _, keys := g.backend.typed(); keys != "" {
 		t.Fatalf("keys = %q from a message made before the reconnect", keys)
@@ -510,7 +528,7 @@ func TestWithScreensOffReadSendsNoScreenAndItsMessageStillAnswers(t *testing.T) 
 	if g.bot.buttons() != "key:esc" {
 		t.Errorf("a notification without a screen has buttons %q, want only Esc", g.bot.buttons())
 	}
-	g.w.Observe(t7("blocked"), true) // a reconnect: the notification answers nothing now
+	g.loseStream() // the notification answers nothing now
 	g.do(msg(1, 123, "/read", note))
 	if g.backend.reads != 0 {
 		t.Errorf("the screen was read %d times with screen_lines = 0", g.backend.reads)

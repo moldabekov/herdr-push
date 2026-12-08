@@ -94,10 +94,10 @@ func (w *Watcher) now() time.Time {
 // Agent returns the last known state of an agent and its revision.
 //
 // The revision names one status of that agent. It starts at 1 and changes
-// whenever the state, the kind or the message does, and whenever a known
-// agent comes in a snapshot: the stream restarted then, and what happened in
-// between is unknown. Two prompts of one agent thus never share a revision,
-// even when both read "blocked".
+// whenever the state, the kind or the message does, and whenever the watcher
+// loses the stream of the agent's backend: what happened until it is back is
+// unknown. Two prompts of one agent thus never share a revision, even when
+// both read "blocked".
 func (w *Watcher) Agent(key string) (herdr.Agent, uint64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -125,6 +125,23 @@ func (w *Watcher) init() {
 	}
 }
 
+// lost records that a backend's stream ended. Every agent of that backend
+// gets a new revision: until the stream is back nobody knows what they do,
+// so nothing made for what they asked before may answer what they ask then.
+//
+// A backend that only shows its agents again, as the herdr TUI does whenever
+// a pane opens or closes, has lost nothing and does not come here.
+func (w *Watcher) lost(backend string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.init()
+	for key, a := range w.seen {
+		if a.Source == backend {
+			w.rev[key]++
+		}
+	}
+}
+
 // newQuestion reports whether a blocked agent asks something else than it did.
 func newQuestion(old, cur herdr.Agent) bool {
 	return old.State == "blocked" && cur.State == "blocked" && (old.Kind != cur.Kind || old.Msg != cur.Msg)
@@ -149,7 +166,7 @@ func (w *Watcher) observe(a herdr.Agent, initial bool) (string, uint64) {
 	w.init()
 	key := a.Key()
 	before, known := w.seen[key]
-	if !known || initial || !sameStatus(before, a) {
+	if !known || !sameStatus(before, a) {
 		w.rev[key]++
 	}
 	return w.event(a, initial), w.rev[key]
@@ -264,6 +281,7 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 		if w.now().Sub(started) > time.Minute {
 			backoff = time.Second
 		}
+		w.lost(b.Name())
 		w.logf("%s: %v; reconnecting in %s", b.Name(), err, backoff)
 		select {
 		case <-ctx.Done():

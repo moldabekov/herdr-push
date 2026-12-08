@@ -139,6 +139,7 @@ type scriptedBackend struct {
 	mu    sync.Mutex
 	runs  [][]observation
 	calls int
+	stay  bool // keep the stream open after a list instead of ending it
 }
 
 type observation struct {
@@ -157,6 +158,10 @@ func (s *scriptedBackend) Watch(ctx context.Context, obs herdr.Observer) error {
 	}
 	for _, o := range s.runs[n] {
 		obs(o.a, o.initial)
+	}
+	if s.stay {
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	return errors.New("stream ended")
 }
@@ -241,25 +246,60 @@ func TestTheRevisionChangesWithTheStatusAndOnlyWithIt(t *testing.T) {
 	}
 }
 
-// After the stream restarted nobody knows what happened in between: an agent
-// that still waits may ask something new that reads the same. Its revision
-// changes, so nothing made for the earlier prompt can answer this one.
-func TestAReconnectChangesTheRevisionOfAnAgentThatStillWaits(t *testing.T) {
+// After the watcher lost a backend's stream nobody knows what happened in
+// between: an agent that still waits may ask something new that reads the
+// same. Its revision changes, so nothing made for the earlier prompt can
+// answer this one.
+func TestLosingTheStreamChangesTheRevisionOfItsAgents(t *testing.T) {
+	core := &scriptedBackend{runs: [][]observation{{{agent("t1", "blocked"), true}}}}
+	w := &Watcher{Backends: []herdr.Backend{core}, Logf: func(string, ...any) {}}
+	other := herdr.Agent{Source: "tui", Address: "w1:p1", State: "blocked"}
+	w.Observe(other, true)
+	_, otherBefore, _ := w.Agent(other.Key())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go w.Run(ctx)
+	// The first run shows t1 and ends; the second waits for ctx.
+	for {
+		core.mu.Lock()
+		again := core.calls >= 2
+		core.mu.Unlock()
+		if again {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the watcher never reconnected")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, rev, _ := w.Agent("core/t1"); rev != 2 {
+		t.Errorf("revision of core/t1 after the stream was lost = %d, want 2 (it was 1)", rev)
+	}
+	if _, rev, _ := w.Agent(other.Key()); rev != otherBefore {
+		t.Error("losing the core stream changed the revision of an agent of another backend")
+	}
+}
+
+// A backend may show every agent again without having lost anything: the
+// herdr TUI subscribes anew whenever a pane opens or closes. That is no
+// reason to doubt a prompt, so the revision stays.
+func TestSeeingAnAgentAgainInASnapshotKeepsItsRevision(t *testing.T) {
 	w := &Watcher{}
 	w.Observe(agent("t1", "blocked"), true)
 	_, before, _ := w.Agent("core/t1")
 	if ev := w.Observe(agent("t1", "blocked"), true); ev != "" {
-		t.Errorf("the same prompt after a reconnect notified %q", ev)
+		t.Errorf("the same prompt in a later snapshot notified %q", ev)
 	}
-	if _, after, _ := w.Agent("core/t1"); after == before {
-		t.Error("the revision survived a reconnect")
+	if _, after, _ := w.Agent("core/t1"); after != before {
+		t.Errorf("the revision went from %d to %d for a snapshot that shows the same", before, after)
 	}
 }
 
 // The revision is taken when the status is seen, not when the notification
 // goes out: the screen is read in between, and the agent may have moved on.
 func TestANotificationCarriesTheRevisionOfTheStatusItTells(t *testing.T) {
-	b := &scriptedBackend{runs: [][]observation{{{agent("t1", "working"), true}, {agent("t1", "blocked"), false}}}}
+	b := &scriptedBackend{stay: true, runs: [][]observation{{{agent("t1", "working"), true}, {agent("t1", "blocked"), false}}}}
 	got := make(chan Delivery, 1)
 	w := &Watcher{
 		Backends: []herdr.Backend{b},
