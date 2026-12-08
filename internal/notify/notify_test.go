@@ -60,7 +60,7 @@ func TestHeadline(t *testing.T) {
 
 func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":99}}`)
-	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, ReplyHint: true}
+	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
 	sent, err := tg.Send(context.Background(), blocked)
 	if err != nil || sent.ID != "99" {
 		t.Fatalf("Send = %+v, %v", sent, err)
@@ -236,7 +236,7 @@ func TestOptionsReadsTheLastNumberedList(t *testing.T) {
 
 func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Screen = "Allow?\n❯ 1. Yes\n  2. No"
 	if _, err := tg.Send(context.Background(), m); err != nil {
@@ -316,7 +316,7 @@ func keyboard(t *testing.T, got *[]captured, n int) [][]Button {
 // answer to a prompt. A choice gets a button only when it was read.
 func TestThereIsNoButtonForAChoiceThatWasNotRead(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Screen = "Do you want to make this edit to main.go?"
 	if _, err := tg.Send(context.Background(), m); err != nil {
@@ -416,5 +416,67 @@ func TestAPromptIsTheSameOnlyWithTheSameQuestionAndChoices(t *testing.T) {
 	// Nothing read is the same as nothing: there is nothing to compare.
 	if (Prompt{}).Same(Prompt{}) || ls.Same(Prompt{}) {
 		t.Error("a screen without choices counts as the same prompt")
+	}
+}
+
+func TestTheMachineIsReadFromTheAddress(t *testing.T) {
+	for address, want := range map[string]string{"t7": "", "vps/t3": "vps", "w1:p1": "", "": ""} {
+		if got := Machine(address); got != want {
+			t.Errorf("Machine(%q) = %q, want %q", address, got, want)
+		}
+	}
+}
+
+// A list of machines is the whole answer to "where may a reply act". No list
+// means nowhere: forgetting to set it must not open every machine.
+func TestMachinesAllowOnlyWhatIsListed(t *testing.T) {
+	cases := []struct {
+		list    Machines
+		address string
+		want    bool
+	}{
+		{nil, "t7", false},
+		{Machines{"local"}, "t7", true},
+		{Machines{"local"}, "vps/t3", false},
+		{Machines{"vps"}, "vps/t3", true},
+		{Machines{"vps"}, "t7", false},
+		{Machines{"vps"}, "vps2/t3", false},
+		{Machines{"local", "vps"}, "vps/t3", true},
+		{Machines{"*"}, "anything/t9", true},
+		{Machines{"*"}, "t7", true},
+		// "local" is this machine, never another one that happens to be named so.
+		{Machines{"local"}, "local/t3", false},
+		{Machines{"*"}, "local/t3", true},
+	}
+	for _, c := range cases {
+		if got := c.list.Allows(c.address); got != c.want {
+			t.Errorf("%v allows %q = %v, want %v", c.list, c.address, got, c.want)
+		}
+	}
+}
+
+// A button under a notification is a promise that a tap does something. For
+// an agent on a machine where replies are off there is none, and the message
+// says why.
+func TestANotificationFromAMachineWithoutRepliesOffersNone(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	m := blocked
+	m.Address = "prod/t3"
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	body := string((*got)[0].body)
+	if strings.Contains(body, "inline_keyboard") {
+		t.Errorf("buttons for a machine where replies are off: %s", body)
+	}
+	if strings.Contains(body, "/type") || !strings.Contains(body, "Replies are off for prod") {
+		t.Errorf("the message does not say that replies are off there: %s", body)
+	}
+	if _, err := tg.Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	if local := string((*got)[1].body); !strings.Contains(local, "inline_keyboard") || strings.Contains(local, "Replies are off") {
+		t.Errorf("a notification from this machine: %s", local)
 	}
 }

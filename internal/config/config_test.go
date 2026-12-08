@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yatping/herdr-push/internal/notify"
 )
 
 func write(t *testing.T, content string) string {
@@ -108,6 +110,60 @@ func TestAllowedUsersMistakesAreRejected(t *testing.T) {
 	for want, content := range cases {
 		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}
+
+// A Telegram account that can answer is a keyboard for every machine herdr
+// reaches. Unless told otherwise, that is this machine only.
+func TestRepliesActOnThisMachineUnlessOthersAreListed(t *testing.T) {
+	c, err := Load(write(t, telegramReply+"chat_id = \"123\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := c.Notify[0].Notifier().(*notify.Telegram)
+	if !bot.Answers("t7") || bot.Answers("prod/t3") {
+		t.Errorf("by default: answers t7 = %v, prod/t3 = %v; want this machine only", bot.Answers("t7"), bot.Answers("prod/t3"))
+	}
+	c, err = Load(write(t, telegramReply+"chat_id = \"123\"\nreply_machines = [\"staging\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot = c.Notify[0].Notifier().(*notify.Telegram)
+	if bot.Answers("t7") || !bot.Answers("staging/t3") || bot.Answers("prod/t3") {
+		t.Errorf("with reply_machines = [staging]: t7 = %v, staging/t3 = %v, prod/t3 = %v", bot.Answers("t7"), bot.Answers("staging/t3"), bot.Answers("prod/t3"))
+	}
+	// Without reply = true nothing answers anywhere.
+	c, err = Load(write(t, "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bot = c.Notify[0].Notifier().(*notify.Telegram); bot.Answers("t7") {
+		t.Error("a bot without reply = true answers")
+	}
+}
+
+func TestReplyMachinesMistakesAreRejected(t *testing.T) {
+	private := telegramReply + "chat_id = \"123\"\n"
+	cases := map[string]string{
+		"needs reply = true":      "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nreply_machines = [\"local\"]\n",
+		"reply_machines is empty": private + "reply_machines = []\n",
+		"is not a machine name":   private + "reply_machines = [\"vps/t3\"]\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+	if _, err := Load(write(t, private+"reply_machines = [\"*\"]\n")); err != nil {
+		t.Errorf("reply_machines = [\"*\"]: %v", err)
+	}
+}
+
+func TestTheSampleNamesTheSettingsThatDecideWhoMayAnswer(t *testing.T) {
+	for _, key := range []string{"# reply = false", "# reply_machines = [\"local\"]", "# allowed_users = ["} {
+		if !strings.Contains(Sample, key) {
+			t.Errorf("the sample config does not mention %q", key)
 		}
 	}
 }

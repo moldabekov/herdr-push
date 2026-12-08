@@ -206,6 +206,63 @@ type Telegram struct {
 	API    string // https://api.telegram.org unless set (for tests)
 	// ReplyHint adds a line saying how to answer, when replies are on.
 	ReplyHint bool
+	// ReplyMachines lists the machines whose agents may be answered. Empty
+	// means none.
+	ReplyMachines Machines
+}
+
+// Machines lists the machines whose agents may be answered: LocalMachine for
+// the one that runs herdr-push, others by the name herdr gives them, and
+// AnyMachine for all.
+type Machines []string
+
+const (
+	LocalMachine = "local"
+	AnyMachine   = "*"
+)
+
+// Machine returns the machine an agent's address is on: "vps" for "vps/t3",
+// and "" for an agent on the machine that runs herdr-push.
+func Machine(address string) string {
+	if m, _, remote := strings.Cut(address, "/"); remote {
+		return m
+	}
+	return ""
+}
+
+// Allows reports whether an agent at address may be answered. An empty list
+// allows nothing, so a list that was never set opens no machine.
+// LocalMachine stands for this machine only, not for another one that
+// happens to have that name.
+func (ms Machines) Allows(address string) bool {
+	m := Machine(address)
+	for _, listed := range ms {
+		switch {
+		case listed == AnyMachine:
+			return true
+		case listed == LocalMachine:
+			if m == "" {
+				return true
+			}
+		case listed == m:
+			return true
+		}
+	}
+	return false
+}
+
+// RepliesOff is what a person is told about an agent that may not be
+// answered.
+func RepliesOff(address string) string {
+	if m := Machine(address); m != "" {
+		return "Replies are off for " + m + ". To answer its agents from here, add \"" + m + "\" to reply_machines in the config."
+	}
+	return "Replies are off for this machine. To answer its agents from here, add \"" + LocalMachine + "\" to reply_machines in the config."
+}
+
+// Answers reports whether a reply may act on the agent at address.
+func (t *Telegram) Answers(address string) bool {
+	return t.ReplyHint && t.ReplyMachines.Allows(address)
 }
 
 func (t *Telegram) Name() string { return "telegram" }
@@ -426,11 +483,17 @@ func ReadPrompt(screen string) Prompt {
 func Options(screen string) []Option { return ReadPrompt(screen).Options }
 
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
+	answers := t.Answers(m.Address)
 	var rows [][]Button
-	if t.ReplyHint && m.Event == "blocked" {
+	if answers && m.Event == "blocked" {
 		rows = Buttons(m)
 	}
-	id, err := t.SendWithButtons(ctx, t.Text(m, t.ReplyHint), 0, rows)
+	text := t.Text(m, answers)
+	if t.ReplyHint && !answers && m.Event != "test" {
+		// Without this line, a message with no buttons looks like a bug.
+		text += "\n<i>" + html.EscapeString(RepliesOff(m.Address)) + "</i>"
+	}
+	id, err := t.SendWithButtons(ctx, text, 0, rows)
 	if err != nil {
 		return Sent{}, err
 	}

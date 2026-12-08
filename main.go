@@ -190,7 +190,7 @@ func run(path string) error {
 		}
 	}
 	if replies != nil {
-		log.Printf("telegram replies on for chat %s", replies.Bot.ChatID)
+		log.Printf("telegram replies on for chat %s, acting on machines %v", replies.Bot.ChatID, []string(replies.Bot.ReplyMachines))
 		go replies.Run(ctx)
 	}
 	w.Run(ctx)

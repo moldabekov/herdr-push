@@ -225,7 +225,7 @@ func newRig(t *testing.T) *rig {
 	s := httptest.NewServer(g.bot)
 	t.Cleanup(s.Close)
 	logf := func(format string, args ...any) { g.logged = append(g.logged, fmt.Sprintf(format, args...)) }
-	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true}
+	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
 	g.w = &watch.Watcher{
 		ScreenLines: 8,
 		Targets:     []watch.Target{{Notifier: bot, Wants: func(string) bool { return true }}},
@@ -247,17 +247,22 @@ func t7(state string) herdr.Agent {
 	return herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: state, Title: "Fix tests"}
 }
 
-// becomes reports a state of the agent to the watcher and, as the watcher
-// does, sends the notification that state calls for. It returns the id of
-// the message the bot sent last.
-func (g *rig) becomes(state string) int64 {
+// sees reports an agent to the watcher and, as the watcher does, sends the
+// notification its state calls for. It returns the id of the message the bot
+// sent last.
+func (g *rig) sees(a herdr.Agent) int64 {
 	g.t.Helper()
-	a := t7(state)
 	if ev := g.w.Observe(a, false); ev != "" {
 		_, rev, _ := g.w.Agent(a.Key())
 		g.w.Notify(context.Background(), g.backend, a, ev, rev)
 	}
 	return g.bot.lastID()
+}
+
+// becomes is sees for the agent t7 in a state.
+func (g *rig) becomes(state string) int64 {
+	g.t.Helper()
+	return g.sees(t7(state))
 }
 
 // asks puts a prompt on the agent's screen and returns the id of the
@@ -866,7 +871,7 @@ func TestOnlyAnAllowedPersonCanAnswerInAGroup(t *testing.T) {
 	w := &watch.Watcher{}
 	w.Observe(t7("working"), true)
 	r := &Telegram{
-		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL},
+		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}},
 		AllowedUsers: []int64{owner},
 		Watcher:      w,
 		Backends:     map[string]herdr.Backend{"core": backend},
@@ -913,7 +918,7 @@ func TestInAPrivateChatTheSenderMustBeThePersonItBelongsTo(t *testing.T) {
 	w := &watch.Watcher{}
 	w.Observe(t7("working"), true)
 	r := &Telegram{
-		Bot:      &notify.Telegram{Token: "x", ChatID: "123", API: s.URL},
+		Bot:      &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}},
 		Watcher:  w,
 		Backends: map[string]herdr.Backend{"core": backend},
 		Logf:     func(string, ...any) {},
@@ -973,5 +978,70 @@ func TestATapThatLeadsNowhereSaysSo(t *testing.T) {
 	a := g.bot.answers()
 	if len(a) != 2 || !strings.Contains(a[0], "don't know which agent") || a[1] != "That agent is gone." {
 		t.Errorf("answers = %q", a)
+	}
+}
+
+// A Telegram account that can answer is a keyboard for every machine herdr
+// reaches, production among them. A reply acts only on the machines that are
+// listed; without a list, on the machine that runs herdr-push.
+func TestRepliesActOnlyOnMachinesThatAreListed(t *testing.T) {
+	g := newRig(t)
+	prod := func(state string) herdr.Agent {
+		return herdr.Agent{Source: "core", Address: "prod/t3", App: "claude-code", Where: "db / 1", State: state}
+	}
+	g.backend.show(askRm)
+	note := g.sees(prod("blocked"))
+	if text := g.bot.lastText(); g.bot.buttons() != "" || !strings.Contains(text, "Replies are off for prod") {
+		t.Errorf("the notification from prod has buttons %q and says %q", g.bot.buttons(), text)
+	}
+	g.do(
+		tap(1, 123, "key:1", note), tap(2, 123, "key:esc", note),
+		msg(3, 123, "1", note), msg(4, 123, "/keys 1", note), msg(5, 123, "/type yes", note), msg(6, 123, "drop it", note),
+	)
+	g.sees(prod("working"))
+	g.do(msg(7, 123, "and now the next table", note), msg(8, 123, "/keys ctrl+c", note))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Fatalf("replies reached a machine that is not listed: sends %q, keys %q", sends, keys)
+	}
+	if text := g.bot.lastText(); !strings.Contains(text, "Replies are off for prod") || !strings.Contains(text, "reply_machines") {
+		t.Errorf("the refusal %q does not say why, or what to set", text)
+	}
+	if a := g.bot.answers(); len(a) != 2 || !strings.Contains(a[0], "Replies are off for prod") {
+		t.Errorf("the taps were answered %q", a)
+	}
+
+	// Looking is not acting: Read still shows the screen. It offers nothing
+	// to press, also while the agent waits.
+	g.sees(prod("blocked"))
+	g.do(msg(9, 123, "/read", note))
+	if text := g.bot.lastText(); !strings.Contains(text, "rm -rf ~") || g.bot.buttons() != "" {
+		t.Errorf("Read of prod sent %q with buttons %q", text, g.bot.buttons())
+	}
+	g.do(tap(10, 123, "key:1", g.bot.lastID()))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Errorf("keys = %q from the message Read sent about prod", keys)
+	}
+
+	// Listing the machine turns replies on for it.
+	g.r.Bot.ReplyMachines = []string{"local", "prod"}
+	g.sees(prod("working"))
+	listed := g.sees(prod("blocked"))
+	g.do(tap(11, 123, "key:1", listed))
+	if _, keys := g.backend.typed(); keys != "prod/t3: 1" {
+		t.Errorf("keys = %q, want the choice pressed once prod is listed", keys)
+	}
+}
+
+// reply_machines = ["prod"] leaves this machine out, like any other.
+func TestThisMachineIsNotAnsweredUnlessListed(t *testing.T) {
+	g := newRig(t)
+	g.r.Bot.ReplyMachines = []string{"prod"}
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:esc", note), msg(2, 123, "/keys 1", note))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Errorf("replies reached this machine though it is not listed: sends %q, keys %q", sends, keys)
+	}
+	if text := g.bot.lastText(); !strings.Contains(text, "Replies are off for this machine") {
+		t.Errorf("the refusal says %q", text)
 	}
 }

@@ -51,6 +51,9 @@ type Notify struct {
 	// needs it; a private chat does not. Users holds them once checked.
 	AllowedUsers []string `toml:"allowed_users"`
 	Users        []int64  `toml:"-"`
+	// ReplyMachines lists the machines whose agents may be answered: "local"
+	// for the one that runs herdr-push, others by name, "*" for all.
+	ReplyMachines []string `toml:"reply_machines"`
 
 	// discord, slack, webhook
 	URL     string            `toml:"url"`
@@ -208,6 +211,9 @@ func (n *Notify) checkReply() error {
 		if len(n.AllowedUsers) > 0 {
 			return errors.New("allowed_users needs reply = true")
 		}
+		if n.ReplyMachines != nil {
+			return errors.New("reply_machines needs reply = true")
+		}
 		return nil
 	}
 	if n.Type != "telegram" {
@@ -227,6 +233,25 @@ func (n *Notify) checkReply() error {
 	if id, err := strconv.ParseInt(n.ChatID, 10, 64); (err != nil || id <= 0) && len(n.Users) == 0 {
 		return errors.New("reply in a group needs allowed_users: the Telegram user ids that may answer agents")
 	}
+	return n.checkMachines()
+}
+
+// checkMachines checks where replies may act. Left out, that is the machine
+// that runs herdr-push and no other: a Telegram account that can answer is a
+// keyboard for every machine herdr reaches.
+func (n *Notify) checkMachines() error {
+	if n.ReplyMachines == nil {
+		n.ReplyMachines = []string{notify.LocalMachine}
+		return nil
+	}
+	if len(n.ReplyMachines) == 0 {
+		return errors.New(`reply_machines is empty, so replies would act nowhere; leave it out for ["local"], or set reply = false`)
+	}
+	for _, m := range n.ReplyMachines {
+		if m == "" || strings.ContainsAny(m, "/ \t\r\n") {
+			return fmt.Errorf("reply_machines: %q is not a machine name (for the address prod/t3, the name is prod)", m)
+		}
+	}
 	return nil
 }
 
@@ -234,7 +259,7 @@ func (n *Notify) checkReply() error {
 func (n Notify) Notifier() notify.Notifier {
 	switch n.Type {
 	case "telegram":
-		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply}
+		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines}
 	case "discord":
 		return &notify.Discord{URL: n.URL}
 	case "slack":
@@ -288,6 +313,8 @@ screen_lines = 8
 # token = "${TELEGRAM_BOT_TOKEN}"   # from @BotFather
 # chat_id = "123456789"             # your chat with the bot; see the README
 # reply = false                     # true: reply to a notification to answer that agent
+# reply_machines = ["local"]        # where a reply may act: this machine; add others by name, or "*"
+# allowed_users = ["123456789"]     # needed in a group chat: the Telegram user ids that may answer
 
 # [[notify]]
 # type = "discord"

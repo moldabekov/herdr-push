@@ -30,8 +30,10 @@ type Watcher interface {
 // chat and the people allowed in it are listened to; anything else is
 // dropped unread.
 //
-// While an agent waits for an answer, one message at most may answer it: the
-// newest that showed what the agent asks, see claim.
+// A reply acts only on agents of the machines the bot answers for, see
+// notify.Telegram.Answers. While an agent waits for an answer, one message
+// at most may answer it: the newest that showed what the agent asks, see
+// claim.
 type Telegram struct {
 	Bot         *notify.Telegram
 	Watcher     Watcher
@@ -141,7 +143,7 @@ func (t *Telegram) shows(messageID int64, s seen, take bool) (notify.Prompt, boo
 	defer t.mu.Unlock()
 	key := s.agent.Key()
 	v, ok := t.live[key]
-	if !ok || !s.waits() || s.rev == 0 || v.rev != s.rev || v.message != messageID {
+	if !ok || !s.waits() || s.rev == 0 || v.rev != s.rev || v.message != messageID || !t.Bot.Answers(s.agent.Address) {
 		return notify.Prompt{}, false
 	}
 	if take {
@@ -443,8 +445,16 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 		}
 	}
 	a := s.agent
-	if now, ok := t.find(a.Key()); !s.waits() || !ok || now.rev != s.rev {
-		t.say(ctx, replyTo, look(screen, t.ScreenLines, s.waits()))
+	now, ok := t.find(a.Key())
+	switch {
+	case !s.waits():
+		t.say(ctx, replyTo, look(screen, t.ScreenLines))
+		return
+	case !t.Bot.Answers(a.Address):
+		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+html.EscapeString(notify.RepliesOff(a.Address)))
+		return
+	case !ok || now.rev != s.rev:
+		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\nIt changed while this was read. Reply /read again to answer it.")
 		return
 	}
 	m := notify.Message{
@@ -467,20 +477,14 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 }
 
 // look renders a screen that answers nothing: a plain look at the agent.
-func look(screen string, lines int, moved bool) string {
-	var text string
+func look(screen string, lines int) string {
 	switch {
 	case lines <= 0:
-		text = screensOff
+		return screensOff
 	case strings.TrimSpace(screen) == "":
-		text = "Its screen is empty."
-	default:
-		text = "<pre>" + html.EscapeString(tail(screen, 3500)) + "</pre>"
+		return "Its screen is empty."
 	}
-	if moved {
-		text += "\nIt changed while this was read. Reply /read again to answer it."
-	}
-	return text
+	return "<pre>" + html.EscapeString(tail(screen, 3500)) + "</pre>"
 }
 
 // again shows what an agent asks now, after a message that no longer does.
@@ -524,6 +528,8 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	case c.Data == "read":
 		t.answerTap(ctx, c, "")
 		t.show(ctx, note, s)
+	case !t.Bot.Answers(s.agent.Address):
+		t.answerTap(ctx, c, notify.RepliesOff(s.agent.Address))
 	case strings.HasPrefix(c.Data, "key:"):
 		t.tapKey(ctx, c, s, strings.TrimPrefix(c.Data, "key:"))
 	default:
@@ -602,6 +608,12 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 		return
 	}
 	r := answer{id: m.MessageID, note: m.ReplyToMessage.MessageID, s: s}
+	// Looking is allowed for every agent a notification came from. Acting
+	// is not: a reply acts only on the machines that are listed.
+	if cmd != "/read" && !t.Bot.Answers(s.agent.Address) {
+		t.say(ctx, r.id, html.EscapeString(notify.RepliesOff(s.agent.Address)))
+		return
+	}
 	switch cmd {
 	case "/read":
 		t.show(ctx, r.id, s)
