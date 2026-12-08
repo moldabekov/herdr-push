@@ -264,34 +264,74 @@ func (t *Telegram) poll(ctx context.Context, offset int64) ([]update, error) {
 	return ups, t.Bot.Call(pctx, "getUpdates", params, &ups)
 }
 
+// pause waits for d and reports whether ctx is still alive.
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// longer returns the next wait after one that was not enough.
+func longer(backoff time.Duration) time.Duration {
+	if backoff < time.Minute {
+		return backoff * 2
+	}
+	return backoff
+}
+
+// skipEarlier drops what was sent while herdr-push was not running: an old
+// reply must not reach an agent that has moved on. It does not give up,
+// because reading on without it would replay all of that. It reports false
+// when ctx ended first.
+func (t *Telegram) skipEarlier(ctx context.Context) (int64, bool) {
+	for backoff := time.Second; ; backoff = longer(backoff) {
+		offset, err := t.dropBacklog(ctx, 0)
+		if err == nil {
+			return offset, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		t.logf("telegram replies: could not skip earlier messages: %v; retrying in %s", err, backoff)
+		if !pause(ctx, backoff) {
+			return 0, false
+		}
+	}
+}
+
+// afterError logs a failed poll and returns the offset to ask from next.
+func (t *Telegram) afterError(ctx context.Context, err error, offset int64, backoff time.Duration) int64 {
+	if !errors.Is(err, notify.ErrUnreadable) {
+		t.logf("telegram replies: %v; retrying in %s", err, backoff)
+		return offset
+	}
+	// Asking again would return the same batch and stop replies for good.
+	// Dropping it loses at most some answers.
+	next, derr := t.dropBacklog(ctx, offset)
+	if derr != nil {
+		t.logf("telegram replies: %v; could not drop the pending messages either: %v; retrying in %s", err, derr, backoff)
+		return offset
+	}
+	t.logf("telegram replies: %v; dropped the pending messages", err)
+	return next
+}
+
 // Run polls for messages until ctx ends.
 func (t *Telegram) Run(ctx context.Context) {
-	// Skip whatever was sent while herdr-push was not running: an old reply
-	// must not reach an agent that has moved on.
-	offset, _ := t.dropBacklog(ctx, 0)
+	offset, ok := t.skipEarlier(ctx)
 	backoff := time.Second
-	for ctx.Err() == nil {
+	for ok && ctx.Err() == nil {
 		ups, err := t.poll(ctx, offset)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			if errors.Is(err, notify.ErrUnreadable) {
-				// Asking again would return the same batch and stop replies
-				// for good. Dropping it loses at most some answers.
-				offset, _ = t.dropBacklog(ctx, offset)
-				t.logf("telegram replies: %v; dropped the pending messages", err)
-			} else {
-				t.logf("telegram replies: %v; retrying in %s", err, backoff)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			if backoff < time.Minute {
-				backoff *= 2
-			}
+			offset = t.afterError(ctx, err, offset, backoff)
+			ok = pause(ctx, backoff)
+			backoff = longer(backoff)
 			continue
 		}
 		backoff = time.Second

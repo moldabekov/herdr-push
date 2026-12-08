@@ -85,6 +85,10 @@ type fakeBot struct {
 	// The next polls for new updates fail: garbled answers them with a body
 	// that is not JSON, broken with an HTTP 500.
 	garbled, broken int
+	// failDrop names the requests to drop the backlog (offset -1) that fail,
+	// counted from 0.
+	failDrop map[int]bool
+	drops    int
 }
 
 type call struct {
@@ -102,7 +106,13 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/getUpdates"):
 		var ups []map[string]any
-		if params["offset"].(float64) == -1 {
+		offset := params["offset"].(float64)
+		if offset == -1 {
+			b.drops++
+			if b.failDrop[b.drops-1] {
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+				return
+			}
 			ups = []map[string]any{{"update_id": 9}} // a stale update from before the start
 		} else if b.garbled > 0 {
 			b.garbled--
@@ -113,7 +123,13 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		} else if len(b.updates) > 0 {
-			ups, b.updates = b.updates[0], b.updates[1:]
+			var batch []map[string]any
+			batch, b.updates = b.updates[0], b.updates[1:]
+			for _, u := range batch { // as Telegram does: nothing from before the offset
+				if id, _ := u["update_id"].(int64); float64(id) >= offset {
+					ups = append(ups, u)
+				}
+			}
 		} else {
 			b.mu.Unlock()
 			time.Sleep(20 * time.Millisecond)
@@ -752,6 +768,55 @@ func TestAFailedPollIsRetriedWithoutDroppingUpdates(t *testing.T) {
 	cancel()
 	if got := bot.offsets(); count(got, -1) != 1 {
 		t.Errorf("getUpdates offsets = %v, want the backlog dropped only at the start", got)
+	}
+}
+
+// What was sent while herdr-push was down must not be acted on: the agents
+// have moved on. If the request that skips it fails, starting to read anyway
+// would replay it all.
+func TestNothingIsReadBeforeEarlierMessagesAreSkipped(t *testing.T) {
+	g := newRig(t)
+	g.w.Observe(t7("working"), false)
+	g.r.Remember(77, "core/t7")
+	g.bot.failDrop = map[int]bool{0: true}
+	g.bot.updates = [][]map[string]any{{
+		msg(5, 123, "sent last night, to an agent that has moved on", 77),
+		msg(30, 123, "/agents", 0),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go g.r.Run(ctx)
+	waitUntil(t, ctx, "the answer to /agents", func() bool { return len(g.bot.texts()) >= 1 })
+	cancel()
+	if sends, _ := g.backend.typed(); sends != "" {
+		t.Errorf("a message from before the start was typed: %q", sends)
+	}
+	if got := g.bot.offsets(); len(got) < 3 || got[0] != -1 || got[1] != -1 || got[2] != 10 {
+		t.Errorf("getUpdates offsets = %v, want the skip tried again before anything is read", got)
+	}
+	if log := strings.Join(g.logged, "\n"); !strings.Contains(log, "could not skip") {
+		t.Errorf("the failed skip passed unnoticed: log %q", log)
+	}
+}
+
+// When a batch cannot be read and dropping it fails too, the log must not
+// claim it was dropped.
+func TestAFailedDropIsNotReportedAsDone(t *testing.T) {
+	g := newRig(t)
+	g.bot.garbled = 1
+	g.bot.failDrop = map[int]bool{1: true}
+	g.bot.updates = [][]map[string]any{{msg(30, 123, "/agents", 0)}}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go g.r.Run(ctx)
+	waitUntil(t, ctx, "the answer to /agents", func() bool { return len(g.bot.texts()) >= 1 })
+	cancel()
+	log := strings.Join(g.logged, "\n")
+	if strings.Contains(log, "; dropped the pending messages") {
+		t.Errorf("the log claims a drop that failed: %q", log)
+	}
+	if !strings.Contains(log, "could not drop") {
+		t.Errorf("the failed drop passed unnoticed: log %q", log)
 	}
 }
 
