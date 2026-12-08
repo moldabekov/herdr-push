@@ -480,3 +480,24 @@ func TestANotificationFromAMachineWithoutRepliesOffersNone(t *testing.T) {
 		t.Errorf("a notification from this machine: %s", local)
 	}
 }
+
+// A body that breaks off is a failed request: the same request may well
+// work the next time. It must not look like an answer that cannot be read,
+// because the reply side drops the pending messages for that.
+func TestABodyThatBreaksOffIsAFailureNotAnUnreadableAnswer(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "500")
+		_, _ = io.WriteString(w, `{"ok":true,"result":[{"update_id":1,"mess`)
+	}))
+	defer s.Close()
+	err := (&Telegram{Token: "T0K", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if err == nil {
+		t.Fatal("a body that broke off was taken as an answer")
+	}
+	if errors.Is(err, ErrUnreadable) {
+		t.Errorf("err = %v, want a plain failure that is tried again", err)
+	}
+	if strings.Contains(err.Error(), "T0K") {
+		t.Errorf("the error shows the token: %v", err)
+	}
+}

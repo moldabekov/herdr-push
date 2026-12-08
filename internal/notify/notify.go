@@ -160,9 +160,14 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 		return nil, fmt.Errorf("%s: %w", host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	out, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if resp.StatusCode/100 != 2 {
 		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
+	}
+	if err != nil {
+		// The body broke off. That is a failed request, not an answer that
+		// cannot be read: asking again may well work.
+		return nil, fmt.Errorf("%s: the response broke off: %w", host, err)
 	}
 	if len(out) > limit {
 		return nil, fmt.Errorf("%s: %w: larger than %d bytes", host, ErrUnreadable, limit)

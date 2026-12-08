@@ -51,6 +51,8 @@ go test ./... && go build -o ~/.local/bin/herdr-push .
 
 herdr-push is one binary with no runtime dependencies.
 
+The reply rules in this README (who may answer, on which machines, which prompt) are not in a release yet. Until one has them, Homebrew, the download and `go install …@latest` give you the older behaviour: build the branch that contains this README, from your checkout of it.
+
 The release archives and the Homebrew cask are not built by this repository's CI, and they are not signed or notarized. The cask removes the macOS quarantine flag so the binary starts. herdr-push can type into your agents, so if that matters to you, build it from source.
 
 `go install` puts it in `$(go env GOPATH)/bin` (usually `~/go/bin`). If your shell says `command not found`, add that folder to your `PATH`, or link it next to `hc`:
@@ -207,7 +209,7 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 - **Your Telegram account is the key.** Whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, keep the token out of the config file (`token = "${TELEGRAM_BOT_TOKEN}"`), and list only the machines you want to answer from a phone.
 - **There is a moment between the check and the key press.** `hc keys` has no "only if it still asks this" option, so an agent that changes its prompt in that moment gets the key. The checks above make that moment short; they cannot remove it.
 - **Six lines are not everything.** Two prompts with the same choices and the same six lines above them look the same to herdr-push. A prompt without numbered choices cannot be compared with the screen at all; for it, the first two checks are all there is.
-- **Text to an agent that does not wait.** `hc send` refuses to type into a program that turns out to be blocked. With the herdr TUI, herdr-push has no such check to rely on, so there a sentence can land in a prompt that appeared a moment ago.
+- **Text and keys to an agent that does not wait.** The checks above are for an agent that waits. For one that does not, by what herdr-push knows, a reply is typed and `/keys` are pressed without them. If the agent started to ask something a moment ago, `hc send` still refuses the text, because it is never forced. `/keys` has no such safeguard, and neither has text through the herdr TUI: both can land in that new prompt.
 - **A reported failure can still land.** herdr-push gives `hc` 15 seconds; `hc send` may hold text longer than that for a draft in the terminal. If a reply says it failed, look before you send it again.
 
 ## Keep it running
