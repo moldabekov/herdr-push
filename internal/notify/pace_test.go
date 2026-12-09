@@ -101,7 +101,7 @@ func (b *busyBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if method != "sendMessage" {
+	if !strings.HasPrefix(method, "send") { // every send posts a message
 		b.other = append(b.other, method)
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		return

@@ -134,7 +134,7 @@ func budget(ctx context.Context) time.Duration {
 
 // turn waits until a message may leave. It returns a *RateLimited at once,
 // without waiting, when that moment is later than the message can wait.
-func (t *Telegram) turn(ctx context.Context) error {
+func (t *Telegram) turn(ctx context.Context, method string) error {
 	clock := t.clock()
 	for {
 		now, most := clock.Now(), budget(ctx)
@@ -143,7 +143,7 @@ func (t *Telegram) turn(ctx context.Context) error {
 			return nil
 		}
 		if wait := at.Sub(now); wait > most {
-			return &RateLimited{Method: sendMethod, After: wait}
+			return &RateLimited{Method: method, After: wait}
 		}
 		if err := clock.Until(ctx, at); err != nil {
 			return err
@@ -156,18 +156,23 @@ func (t *Telegram) turn(ctx context.Context) error {
 	}
 }
 
-const sendMethod = "sendMessage"
+// The Bot API methods that post a message.
+const (
+	methodSendMessage = "sendMessage"
+	methodSendRich    = "sendRichMessage"
+)
 
-// sendMessage posts a message. When Telegram refuses it for sending too
-// much, it waits as long as Telegram says and tries again, and so does every
-// other message through this bot. Only this method waits.
-func (t *Telegram) sendMessage(ctx context.Context, params, result any) error {
+// send calls a method that posts a message. When Telegram refuses it for
+// sending too much, it waits as long as Telegram says and tries again, and
+// so does every other message through this bot. Calls that post nothing
+// (an edit, an answer to a tap) go through Call and never wait.
+func (t *Telegram) send(ctx context.Context, method string, params map[string]any, files []File, result any) error {
 	var err error
 	for range sendTries {
-		if err = t.turn(ctx); err != nil {
+		if err = t.turn(ctx, method); err != nil {
 			return err
 		}
-		err = t.Call(ctx, sendMethod, params, result)
+		err = t.CallFiles(ctx, method, params, files, result)
 		var refusal *RateLimited
 		if !errors.As(err, &refusal) {
 			return err
