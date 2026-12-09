@@ -318,3 +318,84 @@ func TestABorderNearTheLeftEdgeIsNotAPanel(t *testing.T) {
 		t.Errorf("the note was cut out of the screen:\n%s", v.Rest)
 	}
 }
+
+// A real turn with searches, reads, a listing and a shell command, each
+// folded into one line, and a word from the agent before each.
+func TestARealTurnWithFoldedToolCallsShowsItsLastMessage(t *testing.T) {
+	v := Read(claude, fixture(t, "fold-done"), false)
+	if !v.Known || len(v.Said) != 1 || v.Said[0].List || len(v.Said[0].Lines) != 1 {
+		t.Fatalf("known %v, said %+v", v.Known, v.Said)
+	}
+	said := v.Said[0].Lines[0]
+	if !strings.HasPrefix(said, "This folder is a minimal placeholder Go project") || !strings.HasSuffix(said, ".claude/ directories.") {
+		t.Errorf("said %q, want the agent's last message, joined where the terminal wrapped it", said)
+	}
+}
+
+func dialogAfter(transcript string) string {
+	return transcript + strings.Repeat("─", 60) + "\n Bash command\n make\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+}
+
+// Every form a folded tool call was seen in.
+func TestEveryFoldedToolCallSeenIsLeftOut(t *testing.T) {
+	raw := dialogAfter("❯ go\n\n⏺ Let me look around.\n\n  Searched for 1 pattern\n\n  Listed 1 directory\n\n  Read 2 files\n\n  Ran 1 shell command\n\n  Read 1 file, ran 2 shell commands\n\n  Searched for 2 patterns, read 3 files\n\n")
+	wantBlocks(t, Read(claude, raw, true).Said, para("Let me look around."))
+}
+
+// What a tool printed belongs to the tool, also where a blank line stands
+// in it. The agent's message ends where its next tool call starts.
+func TestTheAgentsMessageEndsAtItsNextToolCall(t *testing.T) {
+	raw := dialogAfter("❯ go\n\n⏺ I will list the files.\n\n  They are few.\n\n⏺ Bash(ls)\n  ⎿  a.go\n\n     b.go, after a blank line\n\n")
+	wantBlocks(t, Read(claude, raw, true).Said, para("I will list the files."), para("They are few."))
+}
+
+// "Advising using …" is a line of the program about a tool it runs, with
+// or without a result under it.
+func TestALineAboutARunningToolIsNotTheAgentsLastMessage(t *testing.T) {
+	raw := dialogAfter("❯ go\n\n⏺ The plan is ready.\n\n⏺ Advising using Mythos 5.2\n\n")
+	wantBlocks(t, Read(claude, raw, true).Said, para("The plan is ready."))
+}
+
+// A note of the program starts in the first column. Nothing after it is the
+// agent's, also not what is indented.
+func TestANoteOfTheProgramEndsTheAgentsMessage(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	raw := "❯ go\n\n⏺ Done.\n\n✻ Baked for 2s\n\n※ recap: the build was fixed\n\n  and a second paragraph of the recap\n\n" + rule + "\n❯ \n" + rule + "\n  status"
+	wantBlocks(t, Read(claude, raw, false).Said, para("Done."))
+}
+
+// A terminal that was wider once still shows older lines at that width.
+// Text wraps at the width the frame has now.
+func TestTextWrapsAtTheWidthOfTheFrameNotOfOlderLines(t *testing.T) {
+	rule := strings.Repeat("─", 42)
+	raw := "⏺ " + strings.Repeat("old ", 30) + "\n\n❯ go\n\n⏺ aaaa bbbb cccc dddd eeee ffff gggg hhh\n  iiii jjjj.\n\n✻ Baked for 2s\n\n" + rule + "\n❯ \n" + rule + "\n  status"
+	wantBlocks(t, Read(claude, raw, false).Said, para("aaaa bbbb cccc dddd eeee ffff gggg hhh iiii jjjj."))
+}
+
+// Claude Code can write a short label into the rule over the input line.
+func TestARuleWithALabelIsStillTheFrame(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	labelled := strings.Repeat("─", 50) + " label " + "───"
+	raw := "❯ go\n\n⏺ The answer.\n\n✻ Baked for 2s\n\n" + labelled + "\n❯ \n" + rule + "\n  status"
+	v := Read(claude, raw, false)
+	if !v.Known {
+		t.Fatal("the screen was not recognised")
+	}
+	wantBlocks(t, v.Said, para("The answer."))
+	if strings.Contains(v.Rest, "label") {
+		t.Errorf("the frame is in the rest:\n%s", v.Rest)
+	}
+}
+
+// A line of text with a few rule characters in it is no rule.
+func TestTextWithARuleInItIsNotAFrame(t *testing.T) {
+	for _, line := range []string{
+		strings.Repeat("─", 25) + " a heading the agent drew with words on it that go on and on " + strings.Repeat("─", 25),
+		"see " + strings.Repeat("─", 30),
+		strings.Repeat("─", 20) + " one " + strings.Repeat("─", 5) + " two " + strings.Repeat("─", 5),
+	} {
+		if _, ok := ruled(line); ok {
+			t.Errorf("%q was taken for a rule", line)
+		}
+	}
+}

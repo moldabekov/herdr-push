@@ -45,23 +45,30 @@ const (
 	// minRule is how long a line of dashes must be to count as a rule. A
 	// shorter one is part of some text.
 	minRule = 20
+	// maxRuleLabel is how long a label written into a rule may be.
+	maxRuleLabel = 24
 )
 
-// ruled reports whether a line only draws a horizontal line across the
-// screen, and whether that line is dashed.
+// ruled reports whether a line draws a rule across the screen, and whether
+// it is dashed. A solid rule may carry one short label, as the rule over
+// Claude Code's input line can: "────── label ─".
 func ruled(line string) (dashed, ok bool) {
 	line = strings.TrimSpace(line)
-	if utf8.RuneCountInString(line) < minRule {
-		return false, false
-	}
 	first, _ := utf8.DecodeRuneInString(line)
 	if first != solidRule && first != dashedRule {
 		return false, false
 	}
-	for _, r := range line {
-		if r != first {
-			return false, false
-		}
+	if strings.Count(line, string(first)) < minRule {
+		return false, false
 	}
-	return first == dashedRule, true
+	label := strings.Trim(line, string(first)) // what stands between the rule's two parts
+	switch {
+	case label == "":
+		return first == dashedRule, true
+	case first == dashedRule, utf8.RuneCountInString(label) > maxRuleLabel:
+		return false, false
+	case !strings.HasPrefix(label, " "), strings.ContainsAny(label, string(solidRule)+string(dashedRule)):
+		return false, false // not words set off from the rule, or a second rule
+	}
+	return false, true
 }
