@@ -221,6 +221,10 @@ type Telegram struct {
 	// ReplyMachines lists the machines whose agents may be answered. Empty
 	// means none.
 	ReplyMachines Machines
+	// Clock is the real time unless set (for tests).
+	Clock Clock
+
+	pace pace // holds messages back after Telegram refused one
 }
 
 // Machines lists the machines whose agents may be answered: LocalMachine for
@@ -286,10 +290,14 @@ func (t *Telegram) api() string {
 	return "https://api.telegram.org"
 }
 
-// Call invokes a Bot API method and decodes its result.
+// Call invokes a Bot API method and decodes its result. A request that
+// Telegram refuses for sending too much fails with a *RateLimited.
 func (t *Telegram) Call(ctx context.Context, method string, params any, result any) error {
 	out, err := postLimit(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil, TelegramMaxResponse)
 	if err != nil {
+		if refusal := limited(method, out); refusal != nil {
+			return refusal
+		}
 		if t.Token != "" && strings.Contains(err.Error(), t.Token) { // belt and braces
 			return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), t.Token, "<token>"))
 		}
@@ -304,6 +312,9 @@ func (t *Telegram) Call(ctx context.Context, method string, params any, result a
 		return fmt.Errorf("telegram %s: %w: %v", method, ErrUnreadable, err)
 	}
 	if !resp.OK {
+		if refusal := limited(method, out); refusal != nil {
+			return refusal
+		}
 		return fmt.Errorf("telegram %s: %s", method, resp.Description)
 	}
 	if result == nil {
@@ -364,7 +375,7 @@ func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int
 	var res struct {
 		MessageID int64 `json:"message_id"`
 	}
-	if err := t.Call(ctx, "sendMessage", params, &res); err != nil {
+	if err := t.sendMessage(ctx, params, &res); err != nil {
 		return 0, err
 	}
 	return res.MessageID, nil
