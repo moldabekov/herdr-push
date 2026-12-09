@@ -459,3 +459,75 @@ func TestWithScreensOffReadShowsNoScreenOfAnyAgent(t *testing.T) {
 		}
 	}
 }
+
+// beside puts a panel at the right of a screen: a border in column col, and
+// what says after it on every line.
+func beside(screen string, col int, says string) string {
+	var out []string
+	for _, line := range strings.Split(screen, "\n") {
+		out = append(out, line+strings.Repeat(" ", col-len([]rune(line)))+"│ "+says)
+	}
+	return strings.Join(out, "\n")
+}
+
+const askBeside = "Bash command\n  ls -la\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel"
+
+// Claude Code can show a panel at the right of a prompt, and what it shows
+// changes while the prompt waits. The panel is not what is asked: buttons
+// are named without it, and an answer is checked without it.
+func TestAPromptBesideAPanelIsAnsweredAlthoughThePanelChanged(t *testing.T) {
+	for name, newRig := range map[string]func(*testing.T) *rig{"rich": newRichRig, "plain": newRig} {
+		t.Run(name, func(t *testing.T) {
+			g := newRig(t)
+			g.becomes("working")
+			var history []string
+			for i := 1; i <= 60; i++ {
+				history = append(history, fmt.Sprintf("line %d", i))
+			}
+			above := strings.Join(history, "\n") + "\n"
+			note := g.asks(above + beside(askBeside, 40, "a diff, part one"))
+			if got := g.bot.buttons(); got != "key:1 key:2 key:esc read" {
+				t.Fatalf("buttons = %q", got)
+			}
+			g.backend.show(above + beside(askBeside, 40, "a diff, part two"))
+			g.do(tap(1, 123, "key:1", note))
+			if _, keys := g.backend.typed(); keys != "t7: 1" {
+				t.Fatalf("keys = %q, want the answer to reach the prompt: only the panel changed\n%s", keys, g.log())
+			}
+		})
+	}
+}
+
+// The check is as strict as before: when what is asked changed, the panel
+// does not hide it.
+func TestAPromptBesideAPanelThatChangedItselfIsNotAnswered(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working")
+	note := g.asks(beside(askBeside, 40, "a diff"))
+	g.backend.show(beside(strings.Replace(askBeside, "ls -la", "rm -rf ~", 1), 40, "a diff"))
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("keys = %q, want nothing pressed: the command is another now", keys)
+	}
+}
+
+// The message Read sends is read the same way: without the panel.
+func TestReadOfAPromptBesideAPanelIsAnsweredAlthoughThePanelChanged(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working")
+	first := g.asks(beside(askBeside, 40, "a diff, part one"))
+	g.backend.show(beside(askBeside, 40, "a diff, part two"))
+	g.do(msg(1, 123, "/read", first))
+	again := g.bot.lastID()
+	if again == first || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Fatalf("Read sent message %d with buttons %q", again, g.bot.buttons())
+	}
+	if text := g.bot.lastText(); strings.Contains(text, "a diff") {
+		t.Errorf("the message shows the panel as what is asked: %s", text)
+	}
+	g.backend.show(beside(askBeside, 40, "a diff, part three"))
+	g.do(tap(2, 123, "key:2", again))
+	if _, keys := g.backend.typed(); keys != "t7: 2" {
+		t.Fatalf("keys = %q, want the answer to reach the prompt: only the panel changed\n%s", keys, g.log())
+	}
+}

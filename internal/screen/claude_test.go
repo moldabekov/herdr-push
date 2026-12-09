@@ -399,3 +399,26 @@ func TestTextWithARuleInItIsNotAFrame(t *testing.T) {
 		}
 	}
 }
+
+// The part of a screen the agent speaks in: for Claude Code, what is left
+// of a panel. A screen without one, and one of another program, stay as
+// they are.
+func TestTheMainPartOfAScreenIsWithoutClaudeCodesPanel(t *testing.T) {
+	raw := fixture(t, "panel-bash")
+	main := Main(claude, raw)
+	if strings.Contains(main, "│") {
+		t.Error("the panel's border is still there")
+	}
+	if got, want := strings.Count(main, "\n"), strings.Count(raw, "\n"); got != want {
+		t.Errorf("%d lines became %d: a line must stay a line, or the end of the screen is another", want, got)
+	}
+	if !strings.Contains(main, " ❯ 1. Yes\n") {
+		t.Errorf("the prompt is not what is left:\n…%s", main[max(0, len(main)-400):])
+	}
+	if Main("codex", raw) != raw {
+		t.Error("the screen of another program was changed")
+	}
+	if plain := fixture(t, "bash"); Main(claude, plain) != plain {
+		t.Error("a screen without a panel was changed")
+	}
+}

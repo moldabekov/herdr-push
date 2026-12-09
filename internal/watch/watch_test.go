@@ -1022,3 +1022,54 @@ func TestAWaitEndsWhenItsTimeIsOverOrTheWatcherEnds(t *testing.T) {
 		t.Errorf("a wait of a watcher that ended: %v, want it to end at once", err)
 	}
 }
+
+// beside puts a panel at the right of a screen: a border in column col, and
+// what says after it on every line.
+func beside(screen string, col int, says string) string {
+	var out []string
+	for _, line := range strings.Split(screen, "\n") {
+		out = append(out, line+strings.Repeat(" ", col-len([]rune(line)))+"│ "+says)
+	}
+	return strings.Join(out, "\n")
+}
+
+// Claude Code's side panel is not what the agent asks. A prompt is read
+// from the screen without it, and the screen is shown without it. Only the
+// service that lays the screen out itself gets it whole.
+func TestAPromptBesideAPanelIsHandedOnWithoutThePanel(t *testing.T) {
+	rich := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "rich"}, addresses: map[string]bool{"t1": true}}, full: true}
+	shared := &fakeNotifier{name: "shared"}
+	w := &Watcher{
+		ScreenLines: 6,
+		Targets: []Target{
+			{Notifier: rich, Wants: func(string) bool { return true }},
+			{Notifier: shared, Wants: func(string) bool { return true }},
+		},
+		Logf: func(string, ...any) {},
+	}
+	prompt := "Bash command\n  ls -la\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+	b := &fakeBackend{screen: numbered(40) + "\n" + beside(prompt, 40, "a diff that goes on")}
+	a := agent("t1", "blocked")
+	a.App = "claude-code"
+	w.Notify(context.Background(), b, a, "blocked", 1)
+	for name, got := range map[string]string{"the answering service": rich.got[0].Screen, "the other service": shared.got[0].Screen} {
+		if strings.Contains(got, "│") || strings.Contains(got, "a diff") {
+			t.Errorf("%s got the panel:\n%s", name, got)
+		}
+	}
+	if p := notify.ReadPrompt(rich.got[0].Screen); len(p.Options) != 2 || p.Options[0].Label != "1 · Yes" {
+		t.Errorf("the prompt reads %+v", p.Options)
+	}
+	if !strings.HasSuffix(shared.got[0].Screen, "❯ 1. Yes\n  2. No") {
+		t.Errorf("the other service's lines end with %q", shared.got[0].Screen)
+	}
+	if !strings.Contains(rich.got[0].Full, "│ a diff that goes on") {
+		t.Error("the whole screen must stay whole: its reader cuts the panel itself, and needs its width")
+	}
+	// Another program's screen is nobody's to cut.
+	a.App = "codex"
+	w.Notify(context.Background(), b, a, "blocked", 2)
+	if !strings.Contains(shared.got[1].Screen, "│ a diff") {
+		t.Errorf("the screen of another program was cut:\n%s", shared.got[1].Screen)
+	}
+}

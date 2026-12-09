@@ -4,7 +4,22 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/screen"
 )
+
+// PromptScreen returns the end of an agent's screen as a notification shows
+// it and as a prompt is read from it: its last lines, without what the
+// agent's program shows beside the agent's own part (see screen.Main).
+//
+// Everything that reads a prompt reads it from this: a notification, its
+// buttons, and the check before a key is pressed. They must be given the
+// same text for the same screen, or an answer is refused; so the lines are
+// taken first, and what is beside them is cut from those.
+func PromptScreen(app, text string, lines int) string {
+	return screen.Main(app, herdr.Tail(text, lines))
+}
 
 // What a prompt shows around its choices. ReadPrompt decides what the
 // choices are; nothing here adds one or changes what a key means.

@@ -273,7 +273,7 @@ func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, e
 	if whole {
 		full = screen
 	}
-	return herdr.Tail(screen, lines), herdr.Tail(screen, prompt), full
+	return notify.PromptScreen(a.App, screen, lines), notify.PromptScreen(a.App, screen, prompt), full
 }
 
 const (

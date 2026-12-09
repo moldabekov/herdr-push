@@ -515,7 +515,12 @@ func (t *Telegram) dropButtons(ctx context.Context, messageID int64) {
 func (t *Telegram) read(ctx context.Context, s seen) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, actTimeout)
 	defer cancel()
-	return s.backend.Read(ctx, s.agent.Address, notify.PromptLines(t.ScreenLines))
+	lines := notify.PromptLines(t.ScreenLines)
+	screen, err := s.backend.Read(ctx, s.agent.Address, lines)
+	if err != nil {
+		return "", err
+	}
+	return notify.PromptScreen(s.agent.App, screen, lines), nil
 }
 
 // whole returns the agent's screen for a message about it: all of it when
@@ -558,8 +563,8 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 		t.say(ctx, replyTo, "Couldn't read it: "+html.EscapeString(err.Error()))
 		return
 	}
-	screen := herdr.Tail(full, notify.PromptLines(t.ScreenLines))
 	a := s.agent
+	screen := notify.PromptScreen(a.App, full, notify.PromptLines(t.ScreenLines))
 	now, ok := t.find(a.Key())
 	arms := s.waits() && t.Bot.Answers(a.Address)
 	switch {

@@ -230,7 +230,7 @@ Replies are a remote keyboard, so herdr-push limits them.
 
 - The message is the newest one that showed what the agent asks, and the agent's status has not changed since.
 - That message has not answered yet. Each message answers once.
-- If the message showed numbered choices: the screen, read again at that moment, still shows the same choices under the same six lines above them.
+- If the message showed numbered choices: the screen, read again at that moment, still shows the same choices under the same six lines above them. A panel that Claude Code shows at the right of its transcript does not count: it is left out of every screen before anything is read from it, so a diff that scrolls there does not make an answer fail.
 
 Otherwise nothing is pressed, and you get the screen as it is now, in a message that can answer. `/read` gives you such a message at any time, for example after herdr-push lost its connection to herdr: nobody knows what an agent did in between, so messages from before answer nothing.
 

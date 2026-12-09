@@ -103,3 +103,18 @@ func endsThePane(below []string) bool {
 	}
 	return true
 }
+
+// Main returns a screen without what its program shows beside the part the
+// agent speaks in: the panel at the right of a Claude Code screen. A line
+// stays a line. A screen without a panel, and the screen of another
+// program, are returned as they are.
+func Main(app, raw string) string {
+	if app != appClaudeCode {
+		return raw
+	}
+	lines, _, ok := pane(strings.Split(raw, "\n"))
+	if !ok {
+		return raw
+	}
+	return strings.Join(lines, "\n")
+}
