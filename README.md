@@ -97,7 +97,7 @@ After the connection to herdr was interrupted, herdr-push compares the new state
 
 Each service gets its notification on its own: a service that is slow does not hold up the others.
 
-A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That happens when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so. A notification that left and got no answer is not sent again, because it may have arrived.
+A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That can happen when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so. A notification that left and got no answer is not sent again, because it may have arrived.
 
 ## Services
 

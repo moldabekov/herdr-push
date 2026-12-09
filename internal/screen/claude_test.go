@@ -299,3 +299,22 @@ func TestTextBesideAPanelWrapsAtThePanelsEdge(t *testing.T) {
 	v := Read(claude, strings.Join(lines, "\n")+"\n"+rule+"\n❯ \n"+rule+"\n  status", false)
 	wantBlocks(t, v.Said, para("aaaa bbbb cccc dddd eeee ffff gggg hhh iiii jjjj."))
 }
+
+// A quote or a file tree has a border too, near the left edge, and may be
+// the last thing above a prompt. A panel leaves room for the transcript at
+// its left.
+func TestABorderNearTheLeftEdgeIsNotAPanel(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	raw := "❯ go\n\n⏺ The note says:\n\n  │ first of the note\n  │ second of the note\n  │ third of the note\n  │ fourth of the note\n  │ fifth of the note\n  │ sixth of the note\n\n" +
+		rule + "\n Bash command\n make\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+	v := Read(claude, raw, true)
+	if !v.Known {
+		t.Fatal("the screen was not recognised")
+	}
+	if said := text(v); !strings.Contains(said, "sixth of the note") {
+		t.Errorf("the note was cut out of what the agent said:\n%s", said)
+	}
+	if !strings.Contains(v.Rest, "first of the note") {
+		t.Errorf("the note was cut out of the screen:\n%s", v.Rest)
+	}
+}

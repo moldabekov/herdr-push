@@ -9,6 +9,9 @@ import "strings"
 const (
 	paneBorder   = '│'
 	minPaneLines = 5 // fewer lines with a border prove no panel
+	// minPaneLeft is the least room a panel leaves at its left. A quote or
+	// a file tree the agent drew has its border nearer to the edge.
+	minPaneLeft = 20
 	// wideSlack is how many places left of its column a border may stand.
 	// A character two cells wide moves everything after it one place left
 	// in the text of its line.
@@ -19,9 +22,10 @@ const (
 // width of what is left. For a screen without a panel ok is false and the
 // lines are as they were.
 //
-// A border is a panel's when it stands in one column on minPaneLines lines
-// in a row at least and ends where the frame begins or the screen ends. A
-// table the agent drew has borders too, but text follows it. Lines further
+// A border is a panel's when it stands in one column, minPaneLeft or more
+// from the left, on minPaneLines lines in a row at least, and ends where the
+// frame begins or the screen ends. A table the agent drew has borders too,
+// but text follows it. Lines further
 // up may be without the border: they scrolled away before the panel opened.
 func pane(lines []string) (left []string, width int, ok bool) {
 	col := borderColumn(lines)
@@ -53,13 +57,14 @@ func pane(lines []string) (left []string, width int, ok bool) {
 	return left, col, true
 }
 
-// borderColumn returns the column most lines have a border in, or -1.
+// borderColumn returns the column most lines have a border in, of those that
+// leave room at their left, or -1.
 func borderColumn(lines []string) int {
 	count := map[int]int{}
 	for _, line := range lines {
 		col := 0
 		for _, r := range line {
-			if r == paneBorder {
+			if r == paneBorder && col >= minPaneLeft {
 				count[col]++
 			}
 			col++
