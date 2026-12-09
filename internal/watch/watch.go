@@ -64,8 +64,14 @@ type Watcher struct {
 	Cooldown    time.Duration
 	MinWorking  time.Duration // a done turn shorter than this stays quiet
 	OnSent      SentFunc
-	Logf        func(format string, args ...any)
-	Now         func() time.Time
+	// OnChange is called whenever an agent is seen with another status than
+	// before, with the revision that names the new one. Losing a backend's
+	// stream is no such sight. The calls come from the goroutine that
+	// follows the stream, in the order the changes were seen, and the
+	// stream waits for each: it must return quickly.
+	OnChange func(a herdr.Agent, rev uint64)
+	Logf     func(format string, args ...any)
+	Now      func() time.Time
 
 	mu    sync.Mutex
 	state map[string]string    // agent key -> last state
@@ -155,22 +161,22 @@ func sameStatus(old, cur herdr.Agent) bool {
 
 // Observe records an agent's state and reports the event to notify, if any.
 func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
-	ev, _ := w.observe(a, initial)
+	ev, _, _ := w.observe(a, initial)
 	return ev
 }
 
 // observe is Observe that also returns the agent's revision as of this
-// observation.
-func (w *Watcher) observe(a herdr.Agent, initial bool) (string, uint64) {
+// observation, and whether the observation changed it.
+func (w *Watcher) observe(a herdr.Agent, initial bool) (event string, rev uint64, changed bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.init()
 	key := a.Key()
 	before, known := w.seen[key]
-	if !known || !sameStatus(before, a) {
+	if changed = !known || !sameStatus(before, a); changed {
 		w.rev[key]++
 	}
-	return w.event(a, initial), w.rev[key]
+	return w.event(a, initial), w.rev[key], changed
 }
 
 // event records the observation and decides what to tell. w.mu is held.
@@ -221,33 +227,51 @@ func answers(t Target, address string) bool {
 	return ok && an.Answers(address)
 }
 
-// screens reads the agent's screen for an event. short is what screen_lines
-// allows, and goes to every service. tall is more of the same screen, for a
-// service that can answer a prompt: the choices must be on its message, or a
-// person answers without having seen them. More is read only when such a
-// service takes this event; otherwise tall is short.
-func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) (short, tall string) {
+// fuller reports whether a target shows more of a screen than screen_lines.
+func fuller(t Target) bool {
+	f, ok := t.Notifier.(notify.Fuller)
+	return ok && f.Full()
+}
+
+// screens reads the agent's screen for an event, once, and cuts it for who
+// gets what.
+//
+// short is what screen_lines allows, and goes to every service. tall is more
+// of the same screen, for a service that can answer a prompt: the choices
+// must be on its message, or a person answers without having seen them. full
+// is the whole screen, for a service that lays a notification out for
+// reading. More than screen_lines is read only when a service that takes
+// this event needs it; otherwise tall is short and full is empty.
+func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) (short, tall, full string) {
 	lines := w.ScreenLines
 	if lines <= 0 || b == nil {
-		return "", ""
+		return "", "", ""
 	}
-	want := lines
+	prompt, whole := lines, false
 	for _, t := range w.Targets {
-		if event == "blocked" && t.Wants(event) && answers(t, a.Address) {
-			want = notify.PromptLines(lines)
+		if !t.Wants(event) {
+			continue
 		}
+		if event == "blocked" && answers(t, a.Address) {
+			prompt = notify.PromptLines(lines)
+		}
+		whole = whole || fuller(t)
+	}
+	want := prompt
+	if whole {
+		want = max(want, notify.FullLines)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	screen, err := b.Read(rctx, a.Address, want)
 	if err != nil {
 		w.logf("%s: could not read the screen of %s: %v", b.Name(), a.Key(), err)
-		return "", ""
+		return "", "", ""
 	}
-	if want == lines {
-		return screen, screen
+	if whole {
+		full = screen
 	}
-	return herdr.Tail(screen, lines), screen
+	return herdr.Tail(screen, lines), herdr.Tail(screen, prompt), full
 }
 
 const (
@@ -273,7 +297,7 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 	}
-	short, tall := w.screens(ctx, b, a, event)
+	short, tall, full := w.screens(ctx, b, a, event)
 	var wg sync.WaitGroup
 	for _, t := range w.Targets {
 		if !t.Wants(event) {
@@ -283,6 +307,9 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		mine.Screen = short
 		if event == "blocked" && answers(t, a.Address) {
 			mine.Screen = tall
+		}
+		if fuller(t) {
+			mine.Full = full
 		}
 		wg.Go(func() { w.deliver(ctx, t, mine, a, rev) })
 	}
@@ -339,7 +366,11 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 	for ctx.Err() == nil {
 		started := w.now()
 		err := b.Watch(ctx, func(a herdr.Agent, initial bool) {
-			if ev, rev := w.observe(a, initial); ev != "" {
+			ev, rev, changed := w.observe(a, initial)
+			if changed && w.OnChange != nil {
+				w.OnChange(a, rev)
+			}
+			if ev != "" {
 				go w.Notify(ctx, b, a, ev, rev)
 			}
 		})

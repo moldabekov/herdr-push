@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -687,5 +688,216 @@ func TestAServiceThatAlwaysRefusesIsNotAskedForEver(t *testing.T) {
 	}
 	if len(bot.budget) != 4 {
 		t.Errorf("the service was handed the notification %d times, want 4", len(bot.budget))
+	}
+}
+
+// wholeScreen is a notifier that asks for the whole screen, as the Telegram bot
+// does for its rich layout.
+type wholeScreen struct {
+	answerable
+	full bool
+}
+
+func (f *wholeScreen) Full() bool { return f.full }
+
+func lineCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// screen_lines says how much of a screen may leave the machine. A service
+// that lays a notification out for reading needs the whole screen to find
+// what the agent said in it. Only that service gets it.
+func TestOnlyAServiceThatAsksGetsTheWholeScreen(t *testing.T) {
+	rich := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "rich"}}, full: true}
+	shared := &fakeNotifier{name: "shared"}
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets: []Target{
+			{Notifier: rich, Wants: func(string) bool { return true }},
+			{Notifier: shared, Wants: func(string) bool { return true }},
+		},
+		Logf: func(string, ...any) {},
+	}
+	b := &fakeBackend{screen: numbered(100)}
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 1)
+	if len(b.read) != 1 || b.read[0] != notify.FullLines {
+		t.Fatalf("lines read = %v, want one read of %d for all services", b.read, notify.FullLines)
+	}
+	if got := lineCount(rich.got[0].Full); got != 100 {
+		t.Errorf("the service that asked got %d lines of the whole screen, want 100", got)
+	}
+	last5 := "line 96\nline 97\nline 98\nline 99\nline 100"
+	if rich.got[0].Screen != last5 {
+		t.Errorf("its screen_lines part = %q, want the last 5 lines", rich.got[0].Screen)
+	}
+	if shared.got[0].Full != "" || shared.got[0].Screen != last5 {
+		t.Errorf("the shared service got Full %q and Screen %q; want no whole screen and the last 5 lines", shared.got[0].Full, shared.got[0].Screen)
+	}
+}
+
+func TestWithScreenLinesZeroNobodyGetsAnyScreen(t *testing.T) {
+	rich := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "rich"}, addresses: map[string]bool{"t1": true}}, full: true}
+	w := &Watcher{ScreenLines: 0, Targets: []Target{{Notifier: rich, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+	b := &fakeBackend{screen: numbered(100)}
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	if len(b.read) != 0 || rich.got[0].Full != "" || rich.got[0].Screen != "" {
+		t.Errorf("read %v, Full %q, Screen %q; screen_lines = 0 means no screen is read or sent", b.read, rich.got[0].Full, rich.got[0].Screen)
+	}
+}
+
+// What a prompt's buttons are read from, and what an answer is later checked
+// against, must not depend on who else listens or how a message is laid out.
+func TestTheTallerScreenOfAPromptIsTheSameWithAndWithoutAFuller(t *testing.T) {
+	var screens []string
+	for _, full := range []bool{true, false} {
+		bot := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "bot"}, addresses: map[string]bool{"t1": true}}, full: full}
+		w := &Watcher{ScreenLines: 5, Targets: []Target{{Notifier: bot, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+		b := &fakeBackend{screen: numbered(100)}
+		w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+		if full != (bot.got[0].Full != "") {
+			t.Errorf("full %v: whole screen of %d lines", full, lineCount(bot.got[0].Full))
+		}
+		screens = append(screens, bot.got[0].Screen)
+	}
+	if screens[0] != screens[1] || lineCount(screens[0]) != notify.MinPromptLines || !strings.HasSuffix(screens[0], "line 100") {
+		t.Errorf("the prompt's screen is %d lines with the whole screen and %d without; want the same last %d",
+			lineCount(screens[0]), lineCount(screens[1]), notify.MinPromptLines)
+	}
+}
+
+func TestAServiceThatDoesNotTakeTheEventDoesNotMakeTheReadBigger(t *testing.T) {
+	rich := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "rich"}}, full: true}
+	plain := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "plain"}}, full: false}
+	shared := &fakeNotifier{name: "shared"}
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets: []Target{
+			{Notifier: rich, Wants: func(ev string) bool { return ev == "blocked" }},
+			{Notifier: plain, Wants: func(string) bool { return true }},
+			{Notifier: shared, Wants: func(string) bool { return true }},
+		},
+		Logf: func(string, ...any) {},
+	}
+	b := &fakeBackend{screen: numbered(100)}
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 1)
+	if len(b.read) != 1 || b.read[0] != 5 {
+		t.Errorf("lines read = %v, want 5: nobody who takes this event asked for more", b.read)
+	}
+	if len(rich.got) != 0 || plain.got[0].Full != "" || shared.got[0].Full != "" {
+		t.Error("nobody may get the whole screen here")
+	}
+}
+
+// However many services take an event, and whatever each of them gets, the
+// agent's screen is read once: two reads could show two different screens,
+// and one message would carry choices another message never showed.
+func TestTheScreenIsReadOnceForAllServices(t *testing.T) {
+	rich := &wholeScreen{answerable: answerable{fakeNotifier: fakeNotifier{name: "rich"}, addresses: map[string]bool{"t1": true}}, full: true}
+	bot := &answerable{fakeNotifier: fakeNotifier{name: "bot"}, addresses: map[string]bool{"t1": true}}
+	shared := &fakeNotifier{name: "shared"}
+	all := func(string) bool { return true }
+	w := &Watcher{
+		ScreenLines: 5,
+		Targets:     []Target{{Notifier: rich, Wants: all}, {Notifier: bot, Wants: all}, {Notifier: shared, Wants: all}},
+		Logf:        func(string, ...any) {},
+	}
+	b := &fakeBackend{screen: numbered(100)}
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	if len(b.read) != 1 || b.read[0] != notify.FullLines {
+		t.Fatalf("lines read = %v, want one read of %d", b.read, notify.FullLines)
+	}
+	if lineCount(rich.got[0].Full) != 100 || lineCount(rich.got[0].Screen) != notify.MinPromptLines {
+		t.Errorf("the rich service got %d lines whole and %d to answer from", lineCount(rich.got[0].Full), lineCount(rich.got[0].Screen))
+	}
+	if bot.got[0].Full != "" || bot.got[0].Screen != rich.got[0].Screen {
+		t.Error("a service that answers gets the same taller screen, and not the whole one")
+	}
+	if shared.got[0].Full != "" || lineCount(shared.got[0].Screen) != 5 {
+		t.Errorf("the shared service got %d lines, want 5", lineCount(shared.got[0].Screen))
+	}
+}
+
+// seenChange is one call of OnChange.
+type seenChange struct {
+	state string
+	rev   uint64
+}
+
+// Whoever keeps messages about an agent must hear when the agent moves on,
+// with the revision that names its new status, in the order it happened.
+func TestAChangeOfStatusIsReportedWithItsRevision(t *testing.T) {
+	core := &scriptedBackend{stay: true, runs: [][]observation{{
+		{agent("t1", "working"), true},
+		{agent("t1", "blocked"), false},
+		{agent("t1", "blocked"), false}, // the same again: no change
+		{agent("t1", "done"), false},
+	}}}
+	var mu sync.Mutex
+	var got []seenChange
+	w := &Watcher{Backends: []herdr.Backend{core}, Logf: func(string, ...any) {}}
+	w.OnChange = func(a herdr.Agent, rev uint64) {
+		if _, now, _ := w.Agent(a.Key()); now < rev {
+			t.Errorf("a change was reported at revision %d before the watcher recorded it (%d)", rev, now)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, seenChange{a.State, rev})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go w.Run(ctx)
+	want := []seenChange{{"working", 1}, {"blocked", 2}, {"done", 3}}
+	for {
+		mu.Lock()
+		done := len(got) >= len(want)
+		mu.Unlock()
+		if done {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("changes reported: %v, want %v", got, want)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	time.Sleep(50 * time.Millisecond) // a report for the unchanged status would come now
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("changes reported: %v, want %v", got, want)
+	}
+}
+
+func TestLosingTheStreamIsNotReportedAsAChange(t *testing.T) {
+	core := &scriptedBackend{runs: [][]observation{{{agent("t1", "blocked"), true}}}}
+	var mu sync.Mutex
+	var revs []uint64
+	w := &Watcher{Backends: []herdr.Backend{core}, Logf: func(string, ...any) {}}
+	w.OnChange = func(_ herdr.Agent, rev uint64) {
+		mu.Lock()
+		defer mu.Unlock()
+		revs = append(revs, rev)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go w.Run(ctx)
+	for {
+		if _, rev, ok := w.Agent("core/t1"); ok && rev == 2 { // the stream ended once
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the stream was never lost")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(revs) != 1 || revs[0] != 1 {
+		t.Errorf("changes reported at revisions %v, want only the first sight: nobody knows what a lost agent does", revs)
 	}
 }
