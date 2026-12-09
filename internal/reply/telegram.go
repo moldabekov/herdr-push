@@ -121,6 +121,12 @@ const (
 	markGone     = "◽"
 	answeredHere = "answered from here"
 	goneNow      = "no longer asked"
+	// newerBelow heads a message that another message for the same prompt
+	// took the place of.
+	newerBelow = "see the newer message"
+	// notAnswered heads a message whose answer failed. It does not say that
+	// nothing was pressed: a press that failed may have arrived.
+	notAnswered = "not answered from here · reply /read"
 )
 
 // chose says which choice was pressed, for a heading.
@@ -170,10 +176,32 @@ func (t *Telegram) Changed(a herdr.Agent, rev uint64) {
 		return
 	}
 	t.bg.Go(func() {
-		ctx := context.Background() // the calls below end by their own timeouts
-		t.dropButtons(ctx, v.message)
-		t.settle(ctx, v.message, markGone, goneNow)
+		// The calls end by their own timeouts.
+		t.retire(context.Background(), v.message, goneNow)
 	})
+}
+
+// retire shows in the chat that a message can answer nothing any more: its
+// buttons go, and its heading says why. It takes no right away; whoever
+// calls it has done that.
+func (t *Telegram) retire(ctx context.Context, messageID int64, why string) {
+	t.dropButtons(ctx, messageID)
+	t.settle(ctx, messageID, markGone, why)
+}
+
+// armed returns the message that can answer what the agent asks now, or 0.
+func (t *Telegram) armed(key string) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.live[key].message
+}
+
+// take is claim. It also reports whether the message was the one that could
+// answer: such a message has lost its buttons by then, whatever came of it.
+func (t *Telegram) take(ctx context.Context, messageID int64, s seen) (p notify.Prompt, was bool, err error) {
+	_, was = t.shows(messageID, s, false)
+	p, err = t.claim(ctx, messageID, s)
+	return p, was, err
 }
 
 func (t *Telegram) target(messageID int64) (string, bool) {
@@ -587,8 +615,15 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 		return
 	}
 	t.remember(id, a.Key(), rich{sent: sent, about: label(a)})
-	if arms {
-		t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt(screen)})
+	if !arms {
+		return
+	}
+	older := t.armed(a.Key())
+	t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt(screen)})
+	// The message that could answer until now cannot any more, and must
+	// not look as if it could.
+	if older != 0 && older != id && t.armed(a.Key()) == id {
+		t.retire(ctx, older, newerBelow)
 	}
 }
 
@@ -722,11 +757,12 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 	}
 	switch {
 	case errors.Is(err, errEarlier):
-		t.dropButtons(ctx, note)
 		t.answerTap(ctx, c, "That is not what it asks now. See the new message.")
+		t.retire(ctx, note, goneNow)
 		t.again(ctx, note, s.agent.Key())
 	case err != nil:
 		t.answerTap(ctx, c, "Nothing was pressed: "+err.Error())
+		t.settle(ctx, note, markGone, notAnswered)
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
 		// The message that asked says what was chosen. One that cannot,
@@ -797,15 +833,21 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 // refused tells the person why a reply did nothing, when err says it did
 // not pass claim, and reports whether it told. For a message that does not
 // show what the agent asks now, it also shows what the agent does ask.
-func (t *Telegram) refused(ctx context.Context, r answer, err error, what string) bool {
+func (t *Telegram) refused(ctx context.Context, r answer, was bool, err error, what string) bool {
 	switch {
 	case err == nil:
 		return false
 	case errors.Is(err, errEarlier):
 		t.say(ctx, r.id, what+": the message you replied to does not show what it asks now. This is its screen:")
+		if was {
+			t.settle(ctx, r.note, markGone, goneNow)
+		}
 		t.again(ctx, r.id, r.s.agent.Key())
 	default:
 		t.say(ctx, r.id, what+": "+html.EscapeString(err.Error()))
+		if was {
+			t.settle(ctx, r.note, markGone, notAnswered)
+		}
 	}
 	return true
 }
@@ -817,7 +859,7 @@ func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
 		return
 	}
 	if r.s.waits() {
-		if _, err := t.claim(ctx, r.note, r.s); t.refused(ctx, r, err, "Nothing was pressed") {
+		if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, "Nothing was pressed") {
 			return
 		}
 	}
@@ -825,6 +867,9 @@ func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
 	defer cancel()
 	if err := r.s.backend.Keys(actx, r.s.agent.Address, keys); err != nil {
 		t.say(ctx, r.id, "Couldn't press them: "+html.EscapeString(err.Error()))
+		if r.s.waits() {
+			t.settle(ctx, r.note, markGone, notAnswered)
+		}
 		return
 	}
 	if r.s.waits() {
@@ -841,14 +886,18 @@ func (t *Telegram) typed(ctx context.Context, r answer, text string) {
 		t.say(ctx, r.id, "Say what to type, e.g. /type use the staging database")
 		return
 	}
-	if r.s.waits() {
-		if _, err := t.claim(ctx, r.note, r.s); t.refused(ctx, r, err, "Nothing was typed") {
-			return
-		}
+	if !r.s.waits() {
+		t.send(ctx, r, text, false)
+		return
 	}
-	if t.send(ctx, r, text, r.s.waits()) && r.s.waits() {
+	if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, "Nothing was typed") {
+		return
+	}
+	if t.send(ctx, r, text, true) {
 		t.settle(ctx, r.note, markAnswered, answeredHere)
+		return
 	}
+	t.settle(ctx, r.note, markGone, notAnswered)
 }
 
 // plain handles a reply that is no command. An agent that does not wait
@@ -861,7 +910,7 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 	}
 	p, ok := t.shows(r.note, r.s, false)
 	if !ok {
-		t.refused(ctx, r, errEarlier, "Nothing was typed")
+		t.refused(ctx, r, false, errEarlier, "Nothing was typed")
 		return
 	}
 	if !slices.ContainsFunc(p.Options, func(o notify.Option) bool { return o.Key == text }) {
@@ -873,7 +922,7 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 	if err == nil {
 		name, err = t.choose(ctx, r.s, p, text)
 	}
-	if t.refused(ctx, r, err, "Nothing was pressed") {
+	if t.refused(ctx, r, true, err, "Nothing was pressed") {
 		return
 	}
 	t.settle(ctx, r.note, markAnswered, chose(text, name))

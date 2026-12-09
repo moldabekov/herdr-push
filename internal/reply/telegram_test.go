@@ -27,6 +27,8 @@ type fakeBackend struct {
 	asked   []int  // the number of lines each Read asked for
 	onRead  func() // runs once, while the screen is being read
 	onKeys  func() // runs once, after keys were pressed
+	keysErr error  // what pressing keys fails with
+	sendErr error  // what typing fails with
 	sends   []string
 	keys    []string
 }
@@ -62,19 +64,19 @@ func (f *fakeBackend) Send(_ context.Context, addr, text string, blocked bool) e
 		force = " (force)"
 	}
 	f.sends = append(f.sends, addr+": "+text+force)
-	return nil
+	return f.sendErr
 }
 
 func (f *fakeBackend) Keys(_ context.Context, addr string, keys []string) error {
 	f.mu.Lock()
 	f.keys = append(f.keys, addr+": "+strings.Join(keys, " "))
-	after := f.onKeys
+	after, err := f.onKeys, f.keysErr
 	f.onKeys = nil
 	f.mu.Unlock()
 	if after != nil {
 		after()
 	}
-	return nil
+	return err
 }
 
 // typed returns everything typed and pressed so far, as "sends" and "keys".

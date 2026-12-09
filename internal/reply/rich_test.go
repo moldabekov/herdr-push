@@ -2,7 +2,9 @@ package reply
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -261,8 +263,10 @@ func TestReadShowsTheRichLayout(t *testing.T) {
 	if _, keys := g.backend.typed(); keys != "t7: 1" {
 		t.Errorf("keys = %q, want the message Read sent to answer once", keys)
 	}
-	if e := g.bot.edits(); len(e) != 1 || e[0].id != fresh || !strings.HasPrefix(e[0].html, chose1) {
-		t.Errorf("edits = %+v", e)
+	// Two headings changed: the notification's, when Read took its place,
+	// and the new message's, when it was answered.
+	if h := headings(g); len(g.bot.edits()) != 2 || h[note] != seeNewer || h[fresh] != chose1 {
+		t.Errorf("headings = %+v after %d edits", h, len(g.bot.edits()))
 	}
 }
 
@@ -529,5 +533,140 @@ func TestReadOfAPromptBesideAPanelIsAnsweredAlthoughThePanelChanged(t *testing.T
 	g.do(tap(2, 123, "key:2", again))
 	if _, keys := g.backend.typed(); keys != "t7: 2" {
 		t.Fatalf("keys = %q, want the answer to reach the prompt: only the panel changed\n%s", keys, g.log())
+	}
+}
+
+const (
+	seeNewer = "<h3>◽ api / 1 (t7) · claude-code: see the newer message</h3>"
+	notYet   = "<h3>◽ api / 1 (t7) · claude-code: not answered from here · reply /read</h3>"
+)
+
+// headings returns the heading each message was last changed to.
+func headings(g *rig) map[int64]string {
+	out := map[int64]string{}
+	for _, e := range g.bot.edits() {
+		h, _, _ := strings.Cut(e.html, "</h3>")
+		out[e.id] = h + "</h3>"
+	}
+	return out
+}
+
+// Read sends a new message for the same prompt. The older one can answer
+// nothing from then on, and must not look as if it could.
+func TestThePromptThatReadReplacesSaysWhereToLook(t *testing.T) {
+	g := newRichRig(t)
+	first := g.asks(askLs)
+	g.do(msg(1, 123, "/read", first))
+	again := g.bot.lastID()
+	if again == first {
+		t.Fatal("Read sent no message")
+	}
+	if got := headings(g)[first]; got != seeNewer {
+		t.Errorf("the older message is headed %q, want %q", got, seeNewer)
+	}
+	if !slices.Contains(g.bot.dropped(), first) {
+		t.Errorf("the older message kept its buttons: dropped %v", g.bot.dropped())
+	}
+	if _, changed := headings(g)[again]; changed {
+		t.Error("the new message was changed too")
+	}
+	g.do(tap(2, 123, "key:1", again))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want the new message to answer", keys)
+	}
+}
+
+// A second Read does not take the right from the message of the first by
+// mistake: that one is replaced in turn, and only the last answers.
+func TestEveryReadReplacesTheOneBefore(t *testing.T) {
+	g := newRichRig(t)
+	first := g.asks(askLs)
+	g.do(msg(1, 123, "/read", first))
+	second := g.bot.lastID()
+	g.do(msg(2, 123, "/read", second))
+	third := g.bot.lastID()
+	h := headings(g)
+	if h[first] != seeNewer || h[second] != seeNewer || h[third] != "" {
+		t.Errorf("headings = %q, %q, %q", h[first], h[second], h[third])
+	}
+}
+
+// A press that failed may have arrived all the same. The message has lost
+// its buttons, so it says what to do, and does not say nothing was pressed.
+func TestAMessageWhoseAnswerFailedSaysWhatToDo(t *testing.T) {
+	cases := map[string]func(g *rig, note int64){
+		"a tap":     func(g *rig, note int64) { g.do(tap(1, 123, "key:1", note)) },
+		"a typed 1": func(g *rig, note int64) { g.do(msg(1, 123, "1", note)) },
+		"/keys":     func(g *rig, note int64) { g.do(msg(1, 123, "/keys 1", note)) },
+		"/type":     func(g *rig, note int64) { g.do(msg(1, 123, "/type yes please", note)) },
+		"a failed read": func(g *rig, note int64) {
+			g.backend.mu.Lock()
+			g.backend.readErr = errors.New("hc read: timed out")
+			g.backend.mu.Unlock()
+			g.do(tap(1, 123, "key:1", note))
+		},
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newRichRig(t)
+			note := g.asks(askLs)
+			g.backend.keysErr = errors.New("hc keys: timed out")
+			g.backend.sendErr = errors.New("hc send: timed out")
+			answer(g, note)
+			if got := headings(g)[note]; got != notYet {
+				t.Errorf("the message is headed %q, want %q", got, notYet)
+			}
+		})
+	}
+}
+
+// A tap on a prompt that is not what the agent asks any more: the message
+// says so, and the current prompt comes in a new one.
+func TestAPromptThatChangedUnderATapSaysItIsNoLongerAsked(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.backend.show(askRm) // the same revision, another prompt: the screen is what tells
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("keys = %q", keys)
+	}
+	if got := headings(g)[note]; got != gone {
+		t.Errorf("the message is headed %q, want %q", got, gone)
+	}
+	if g.bot.lastID() == note || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Errorf("the current prompt was not shown in a new message: buttons %q", g.bot.buttons())
+	}
+}
+
+// A reply to a message that never asked anything changes no heading: a
+// finished turn was not "no longer asked".
+func TestAReplyToAFinishedTurnWhileTheAgentAsksLeavesItsHeading(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working")
+	done := g.becomes("done")
+	g.asks(askLs)
+	g.do(msg(1, 123, "1", done))
+	if got, changed := headings(g)[done]; changed {
+		t.Errorf("the finished turn is headed %q now", got)
+	}
+}
+
+// A notification for a newer prompt can arrive while Read is at work. Its
+// message is the one that answers; the message Read sends then must not
+// take its buttons.
+func TestReadDoesNotRetireTheMessageOfANewerPrompt(t *testing.T) {
+	g := newRichRig(t)
+	first := g.asks(askLs)
+	const newer = 999
+	g.backend.onRead = func() {
+		_, rev, _ := g.w.Agent("core/t7")
+		g.r.arm("core/t7", view{message: newer, rev: rev + 1, prompt: notify.ReadPrompt(askRm)})
+	}
+	g.do(msg(1, 123, "/read", first))
+	if slices.Contains(g.bot.dropped(), newer) {
+		t.Errorf("the newer prompt's message lost its buttons: dropped %v", g.bot.dropped())
+	}
+	if got := g.r.armed("core/t7"); got != newer {
+		t.Errorf("message %d answers now, want the newer prompt's %d", got, newer)
 	}
 }
