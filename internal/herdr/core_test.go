@@ -156,3 +156,39 @@ func TestCoreGivesHCWhatAPersonWroteAsTextNotAsFlags(t *testing.T) {
 		t.Errorf("hc was called with\n%q\nwant\n%q", got, want)
 	}
 }
+
+// When a terminal waits for an answer, hc ends what it read with a note of
+// its own. That is hc talking, not the agent's screen.
+func TestTheNoteHcAddsToABlockedScreenIsLeftOut(t *testing.T) {
+	const note = "[hc] only its screen: it is blocked; history is not scrolled in this state"
+	cases := []struct{ name, in, want string }{
+		{"a note at the end", "a\nb\n" + note + "\n", "a\nb\n"},
+		{"a note before the blank end of the screen", "a\n" + note + "\n\n  \n", "a\n"},
+		{"no note", "a\nb\n", "a\nb\n"},
+		{"the same words further up are the agent's", "a\n" + note + "\nb\n", "a\n" + note + "\nb\n"},
+		{"nothing", "", ""},
+	}
+	for _, c := range cases {
+		if got := withoutNote(c.in); got != c.want {
+			t.Errorf("%s: withoutNote(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestCoreReadsAScreenWithoutTheNoteOfHC(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	script := "#!/bin/sh\nprintf ' Do you want to proceed?\\n > 1. Yes\\n   2. No\\n[hc] only its screen: it is blocked; history is not scrolled in this state\\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&Core{HC: bin}).Read(context.Background(), "t7", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := " Do you want to proceed?\n > 1. Yes\n   2. No"; got != want {
+		t.Errorf("Read = %q, want %q", got, want)
+	}
+}

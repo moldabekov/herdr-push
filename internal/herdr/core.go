@@ -198,7 +198,22 @@ func (c *Core) Read(ctx context.Context, address string, lines int) (string, err
 	if err != nil {
 		return "", cmdErr("hc read", err)
 	}
-	return Tail(string(out), lines), nil
+	return Tail(withoutNote(string(out)), lines), nil
+}
+
+// hcNote starts a line that hc writes itself under a screen it read, such as
+// "[hc] only its screen: it is blocked; history is not scrolled in this state".
+const hcNote = "[hc] "
+
+// withoutNote returns what hc read without the note hc adds as its last
+// line. The same words further up belong to the screen and stay.
+func withoutNote(out string) string {
+	body := strings.TrimRight(out, " \t\r\n")
+	start := strings.LastIndexByte(body, '\n') + 1
+	if !strings.HasPrefix(body[start:], hcNote) {
+		return out
+	}
+	return body[:start]
 }
 
 // asPerson runs hc as a person at a keyboard would. Inside an hc terminal,
