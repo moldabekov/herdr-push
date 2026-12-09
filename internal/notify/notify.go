@@ -119,22 +119,7 @@ type Answerer interface {
 // Client is the HTTP client notifiers use. It has no timeout of its own:
 // each request takes its deadline from its context, because a Telegram long
 // poll waits far longer than a notification should.
-var Client = &http.Client{Transport: transport()}
-
-// handshakeTimeout is how long a connection may take to become secure. A
-// route that loses packets stalls right there, and the request can be made
-// again on a new connection, see NotSent.
-const handshakeTimeout = 5 * time.Second
-
-func transport() http.RoundTripper {
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return http.DefaultTransport
-	}
-	t := base.Clone()
-	t.TLSHandshakeTimeout = handshakeTimeout
-	return t
-}
+var Client = &http.Client{}
 
 // NotSent is the error of a request that never left: no connection was
 // made, or it failed before any of the request was written to it. Nothing

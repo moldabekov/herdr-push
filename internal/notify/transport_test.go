@@ -248,15 +248,3 @@ func TestARequestThatLeftIsNotSaidToBeUnsent(t *testing.T) {
 		t.Errorf("got %v; a request that left must fail without saying it never left", err)
 	}
 }
-
-// A handshake that stalls must be given up while the send still has time
-// left: the message then goes again on a new connection.
-func TestAStalledHandshakeIsGivenUpBeforeASendRunsOutOfTime(t *testing.T) {
-	tr, ok := Client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("the client's transport is %T, want one with a time for the handshake", Client.Transport)
-	}
-	if tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > DefaultTimeout/2 {
-		t.Errorf("a handshake gets %s of the %s a request has", tr.TLSHandshakeTimeout, DefaultTimeout)
-	}
-}
