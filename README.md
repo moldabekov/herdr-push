@@ -109,7 +109,7 @@ reply = true                    # optional, see "Reply from Telegram"
 # allowed_users = ["123456789"] # needed when chat_id is a group
 ```
 
-Telegram refuses messages from a bot that sends too many at once: it allows about one a second in one chat, and 20 a minute in a group. When that happens, herdr-push waits as long as Telegram says and sends the message then. Messages that wait together leave one second apart. A notification that would have to wait more than two minutes in all is given up, and the log says which.
+Telegram refuses messages from a bot that sends too many at once: it allows about one a second in one chat, and 20 a minute in a group. When that happens, herdr-push waits as long as Telegram says and sends the message then. Messages that wait together leave one second apart. A notification is given up when Telegram asks for more than two minutes of waiting in all, or keeps refusing it; the log says which notification. A prompt that arrives late this way may be about a question the agent no longer asks: its buttons then press nothing, and tapping one sends you the current screen.
 
 ### Discord
 

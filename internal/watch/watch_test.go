@@ -665,7 +665,9 @@ func TestANotificationIsGivenUpWhenTheWaitsAddUpToTooMuch(t *testing.T) {
 	}
 }
 
-// A refusal that asks for no time at all must not turn into an endless loop.
+// A service that refuses again and again, asking for little or no time each
+// time, is handed a notification four times and no more. Every time it may
+// try more than once itself, so more would be a flood of its own.
 func TestAServiceThatAlwaysRefusesIsNotAskedForEver(t *testing.T) {
 	bot := &refusing{fakeNotifier: fakeNotifier{name: "bot"}, always: true}
 	var log logbook
@@ -682,5 +684,8 @@ func TestAServiceThatAlwaysRefusesIsNotAskedForEver(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "gave up") {
 		t.Errorf("the log does not say that it was given up: %q", log.String())
+	}
+	if len(bot.budget) != 4 {
+		t.Errorf("the service was handed the notification %d times, want 4", len(bot.budget))
 	}
 }

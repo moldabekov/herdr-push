@@ -253,13 +253,13 @@ func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, e
 const (
 	// sendTimeout is the time one send to one service gets.
 	sendTimeout = 20 * time.Second
-	// maxRateWait is how long, in all, a notification waits for a service
-	// that refuses it for sending too much. Later than that it is of little
-	// use, and it is given up.
+	// maxRateWait is how much waiting, in all, a service may ask of one
+	// notification by refusing it for sending too much. Later than that the
+	// notification is of little use, and it is given up.
 	maxRateWait = 2 * time.Minute
-	// minRateWait is the least that one refusal counts towards maxRateWait,
-	// so that a service that asks for no time is not asked for ever.
-	minRateWait = time.Second
+	// maxSends is how often one notification is handed to a service that
+	// keeps refusing it. The service may try more than once each time.
+	maxSends = 4
 )
 
 // Notify builds the message for an event and sends it to every target that
@@ -291,11 +291,11 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 
 // deliver sends m to one service. A service that refuses the message for
 // sending too much is asked again with the time it wants on top, in which it
-// sends the message when it may. The waits of one notification may add up to
-// maxRateWait.
+// sends the message when it may. A notification is given up when the waits
+// add up to more than maxRateWait, or after maxSends refusals.
 func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a herdr.Agent, rev uint64) {
 	var wait, waited time.Duration
-	for {
+	for try := 1; ; try++ {
 		sctx, cancel := context.WithTimeout(ctx, wait+sendTimeout)
 		s, err := t.Notifier.Send(sctx, m)
 		cancel()
@@ -311,10 +311,10 @@ func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a her
 			w.logf("%s: %s %s: %v", t.Notifier.Name(), m.Event, a.Key(), err)
 			return
 		}
-		wait = refusal.After
-		waited += max(wait, minRateWait)
-		if waited > maxRateWait {
-			w.logf("%s: gave up on %s %s: %v, and it has waited %s", t.Notifier.Name(), m.Event, a.Key(), err, waited-max(wait, minRateWait))
+		wait = max(refusal.After, 0)
+		waited += wait
+		if try == maxSends || waited > maxRateWait {
+			w.logf("%s: gave up on %s %s after %d tries: %v", t.Notifier.Name(), m.Event, a.Key(), try, err)
 			return
 		}
 		w.logf("%s: %s %s: %v; sending it again then", t.Notifier.Name(), m.Event, a.Key(), err)
