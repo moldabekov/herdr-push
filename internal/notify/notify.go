@@ -359,8 +359,9 @@ func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (in
 
 // Button is one inline keyboard button. Data comes back in a callback query.
 type Button struct {
-	Text string `json:"text"`
-	Data string `json:"callback_data"`
+	Text  string `json:"text"`
+	Data  string `json:"callback_data"`
+	Style string `json:"style,omitempty"` // success, primary or danger; none when empty
 }
 
 // SendWithButtons posts HTML text with rows of inline buttons.
@@ -402,8 +403,11 @@ func PromptLines(configured int) int {
 // key means before pressing it.
 func Buttons(m Message) [][]Button {
 	var rows [][]Button
+	yes := false
 	for _, o := range Options(m.Screen) {
-		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key}})
+		colour := style(o, yes)
+		yes = yes || colour == styleYes
+		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key, Style: colour}})
 	}
 	last := []Button{{Text: "⎋ Esc", Data: "key:esc"}}
 	if m.Screen != "" {
