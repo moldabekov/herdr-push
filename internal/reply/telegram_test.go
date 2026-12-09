@@ -89,6 +89,9 @@ type fakeBot struct {
 	// counted from 0.
 	failDrop map[int]bool
 	drops    int
+	// busy makes the next message be refused for sending too much, with
+	// this many seconds to wait. refused counts those refusals.
+	busy, refused int
 }
 
 type call struct {
@@ -137,6 +140,12 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": ups})
 	case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+		if b.busy > 0 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after %d","parameters":{"retry_after":%d}}`, b.busy, b.busy)
+			b.busy, b.refused = 0, b.refused+1
+			return
+		}
 		b.said = append(b.said, params)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 500 + len(b.said)}})
 	default:
@@ -1073,5 +1082,66 @@ func TestThisMachineIsNotAnsweredUnlessListed(t *testing.T) {
 	}
 	if text := g.bot.lastText(); !strings.Contains(text, "Replies are off for this machine") {
 		t.Errorf("the refusal says %q", text)
+	}
+}
+
+// jumpClock is a clock that goes to whatever moment someone waits for, so a
+// test does not wait.
+type jumpClock struct {
+	mu     sync.Mutex
+	t      time.Time
+	waited []time.Duration
+}
+
+func (c *jumpClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *jumpClock) Until(_ context.Context, at time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if at.After(c.t) {
+		c.waited = append(c.waited, at.Sub(c.t))
+		c.t = at
+	}
+	return nil
+}
+
+// refuseNext makes Telegram refuse the next message for sending too much.
+func (g *rig) refuseNext(seconds int) {
+	g.bot.mu.Lock()
+	defer g.bot.mu.Unlock()
+	g.bot.busy = seconds
+}
+
+// When several agents ask at once, Telegram may refuse a message for some
+// seconds. The message that can answer a prompt must still arrive, and
+// answer: the notification itself, and the one that Read sends.
+func TestAMessageTelegramRefusesForSendingTooMuchStillArrivesAndAnswers(t *testing.T) {
+	g := newRig(t)
+	clock := &jumpClock{t: time.Unix(1_700_000_000, 0)}
+	g.r.Bot.Clock = clock
+
+	g.refuseNext(3)
+	note := g.asks(askLs)
+	if g.bot.refused != 1 || len(g.bot.said) != 1 {
+		t.Fatalf("Telegram refused %d and took %d messages, want 1 and 1", g.bot.refused, len(g.bot.said))
+	}
+	if len(clock.waited) != 1 || clock.waited[0] != 3*time.Second {
+		t.Errorf("waited %v, want once for the 3s Telegram asked for", clock.waited)
+	}
+
+	g.refuseNext(2)
+	g.do(tap(1, 123, "read", note))
+	fresh := g.bot.lastID()
+	if g.bot.refused != 2 || fresh == note || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Fatalf("after Read: %d refusals, last message %d (the notification was %d), buttons %q",
+			g.bot.refused, fresh, note, g.bot.buttons())
+	}
+	g.do(tap(2, 123, "key:2", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: 2" {
+		t.Errorf("keys = %q, want the choice pressed from the message that arrived late", keys)
 	}
 }

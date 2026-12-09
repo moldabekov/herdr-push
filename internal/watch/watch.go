@@ -3,6 +3,7 @@ package watch
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -249,33 +250,74 @@ func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, e
 	return herdr.Tail(screen, lines), screen
 }
 
+const (
+	// sendTimeout is the time one send to one service gets.
+	sendTimeout = 20 * time.Second
+	// maxRateWait is how long, in all, a notification waits for a service
+	// that refuses it for sending too much. Later than that it is of little
+	// use, and it is given up.
+	maxRateWait = 2 * time.Minute
+	// minRateWait is the least that one refusal counts towards maxRateWait,
+	// so that a service that asks for no time is not asked for ever.
+	minRateWait = time.Second
+)
+
 // Notify builds the message for an event and sends it to every target that
 // wants it. rev is the agent's revision when the event was seen.
+//
+// The targets are served side by side, so a service that is slow, or makes
+// a message wait, does not hold up the others. Notify returns when all are
+// done.
 func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string, rev uint64) {
 	m := notify.Message{
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 	}
 	short, tall := w.screens(ctx, b, a, event)
+	var wg sync.WaitGroup
 	for _, t := range w.Targets {
 		if !t.Wants(event) {
 			continue
 		}
-		m.Screen = short
+		mine := m // each service its own copy: the screen differs
+		mine.Screen = short
 		if event == "blocked" && answers(t, a.Address) {
-			m.Screen = tall
+			mine.Screen = tall
 		}
-		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		wg.Go(func() { w.deliver(ctx, t, mine, a, rev) })
+	}
+	wg.Wait()
+}
+
+// deliver sends m to one service. A service that refuses the message for
+// sending too much is asked again with the time it wants on top, in which it
+// sends the message when it may. The waits of one notification may add up to
+// maxRateWait.
+func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a herdr.Agent, rev uint64) {
+	var wait, waited time.Duration
+	for {
+		sctx, cancel := context.WithTimeout(ctx, wait+sendTimeout)
 		s, err := t.Notifier.Send(sctx, m)
 		cancel()
-		if err != nil {
-			w.logf("%s: %s %s: %v", t.Notifier.Name(), event, a.Key(), err)
-			continue
+		var refusal *notify.RateLimited
+		switch {
+		case err == nil:
+			w.logf("%s: %s %s (%s)", t.Notifier.Name(), m.Event, a.Key(), m.Where)
+			if w.OnSent != nil {
+				w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
+			}
+			return
+		case !errors.As(err, &refusal):
+			w.logf("%s: %s %s: %v", t.Notifier.Name(), m.Event, a.Key(), err)
+			return
 		}
-		w.logf("%s: %s %s (%s)", t.Notifier.Name(), event, a.Key(), m.Where)
-		if w.OnSent != nil {
-			w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
+		wait = refusal.After
+		waited += max(wait, minRateWait)
+		if waited > maxRateWait {
+			w.logf("%s: gave up on %s %s: %v, and it has waited %s", t.Notifier.Name(), m.Event, a.Key(), err, waited-max(wait, minRateWait))
+			return
 		}
+		w.logf("%s: %s %s: %v; sending it again then", t.Notifier.Name(), m.Event, a.Key(), err)
 	}
 }
 

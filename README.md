@@ -88,6 +88,8 @@ Each notification includes the last `screen_lines` lines of the agent's screen (
 
 After the connection to herdr was interrupted, herdr-push compares the new state with what it knew and tells you what changed in between.
 
+Each service gets its notification on its own: a service that is slow does not hold up the others.
+
 ## Services
 
 Several services can be on at once, and each can take its own events (`on = ["blocked"]`). Secrets can come from the environment: `token = "${TELEGRAM_BOT_TOKEN}"`.
@@ -106,6 +108,8 @@ reply = true                    # optional, see "Reply from Telegram"
 # reply_machines = ["local"]    # where a reply may act; this machine unless you list others
 # allowed_users = ["123456789"] # needed when chat_id is a group
 ```
+
+Telegram refuses messages from a bot that sends too many at once: it allows about one a second in one chat, and 20 a minute in a group. When that happens, herdr-push waits as long as Telegram says and sends the message then. Messages that wait together leave one second apart. A notification that would have to wait more than two minutes in all is given up, and the log says which.
 
 ### Discord
 

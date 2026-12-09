@@ -455,6 +455,7 @@ func (f *fakeNotifier) Send(_ context.Context, m notify.Message) (notify.Sent, e
 
 func TestNotifySendsToTheTargetsThatWantTheEvent(t *testing.T) {
 	all, blockedOnly := &fakeNotifier{name: "all"}, &fakeNotifier{name: "blocked"}
+	var mu sync.Mutex
 	var sent []string
 	w := &Watcher{
 		ScreenLines: 5,
@@ -463,6 +464,8 @@ func TestNotifySendsToTheTargetsThatWantTheEvent(t *testing.T) {
 			{Notifier: blockedOnly, Wants: func(ev string) bool { return ev == "blocked" }},
 		},
 		OnSent: func(d Delivery) {
+			mu.Lock()
+			defer mu.Unlock()
 			sent = append(sent, fmt.Sprintf("%s:%s:%s:rev%d:%s", d.Notifier.Name(), d.Sent.ID, d.Agent.Key(), d.Rev, d.Message.Event))
 			if d.Message.Screen != "Allow?\n1. Yes" {
 				t.Errorf("the delivery lost the screen it showed: %q", d.Message.Screen)
@@ -481,6 +484,8 @@ func TestNotifySendsToTheTargetsThatWantTheEvent(t *testing.T) {
 	}
 	// A reply is matched to the prompt a notification showed, so each
 	// delivery carries the agent's revision at that moment.
+	// The services of one event are served side by side, in no order.
+	sort.Strings(sent)
 	want := []string{"all:42:core/t1:rev4:done", "all:42:core/t1:rev5:blocked", "blocked:42:core/t1:rev5:blocked"}
 	if strings.Join(sent, " ") != strings.Join(want, " ") {
 		t.Errorf("OnSent calls = %v, want %v", sent, want)
@@ -510,5 +515,172 @@ func TestQuickTurnsStayQuiet(t *testing.T) {
 	w.Observe(agent("t2", "working"), true)
 	if ev := w.Observe(agent("t2", "done"), false); ev != "done" {
 		t.Fatalf("a turn of unknown length = %q", ev)
+	}
+}
+
+// refusing is a service that refuses messages for sending too much, as
+// Telegram does: once for each wait in refuse, then it takes them.
+type refusing struct {
+	fakeNotifier
+	refuse []time.Duration
+	always bool            // refuse every message, asking for no time at all
+	before func()          // called when a send starts
+	budget []time.Duration // the time each send was given
+}
+
+func (r *refusing) Send(ctx context.Context, m notify.Message) (notify.Sent, error) {
+	if r.before != nil {
+		r.before()
+	}
+	r.mu.Lock()
+	deadline, _ := ctx.Deadline()
+	r.budget = append(r.budget, time.Until(deadline))
+	if r.always {
+		r.mu.Unlock()
+		return notify.Sent{}, &notify.RateLimited{Method: "sendMessage"}
+	}
+	if len(r.refuse) > 0 {
+		wait := r.refuse[0]
+		r.refuse = r.refuse[1:]
+		r.mu.Unlock()
+		return notify.Sent{}, &notify.RateLimited{Method: "sendMessage", After: wait}
+	}
+	r.mu.Unlock()
+	return r.fakeNotifier.Send(ctx, m)
+}
+
+func (f *fakeNotifier) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.got)
+}
+
+// logbook collects log lines from several goroutines.
+type logbook struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logbook) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logbook) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+func everything(string) bool { return true }
+
+// A notification that a service refuses for sending too much is the only
+// message that can answer a prompt. It is sent again, with the time the
+// service asked for on top of the usual time for a send.
+func TestANotificationRefusedForSendingTooMuchIsSentAgain(t *testing.T) {
+	bot := &refusing{fakeNotifier: fakeNotifier{name: "bot"}, refuse: []time.Duration{30 * time.Second}}
+	var mu sync.Mutex
+	var sent []Delivery
+	w := &Watcher{
+		Targets: []Target{{Notifier: bot, Wants: everything}},
+		OnSent: func(d Delivery) {
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, d)
+		},
+		Logf: func(string, ...any) {},
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 7)
+	if bot.count() != 1 {
+		t.Fatalf("the service took %d messages, want 1", bot.count())
+	}
+	if len(sent) != 1 || sent[0].Rev != 7 || sent[0].Notifier.Name() != "bot" {
+		t.Errorf("deliveries = %+v, want one from the bot with revision 7", sent)
+	}
+	if len(bot.budget) != 2 {
+		t.Fatalf("the service was asked %d times, want 2", len(bot.budget))
+	}
+	if first := bot.budget[0]; first > 20*time.Second || first < 19*time.Second {
+		t.Errorf("the first send was given %s, want 20s", first)
+	}
+	if second := bot.budget[1]; second > 50*time.Second || second < 49*time.Second {
+		t.Errorf("the second send was given %s, want the 30s asked for and 20s to send", second)
+	}
+}
+
+// A service that makes a message wait must not make the other services wait.
+func TestAServiceThatRefusesDoesNotHoldUpTheOthers(t *testing.T) {
+	other := &fakeNotifier{name: "other"}
+	served := make(chan bool, 2)
+	bot := &refusing{fakeNotifier: fakeNotifier{name: "bot"}, refuse: []time.Duration{30 * time.Second}}
+	bot.before = func() {
+		// Each time the bot is asked, the other service must get its message
+		// without the bot having finished.
+		deadline := time.Now().Add(2 * time.Second)
+		for other.count() == 0 && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		served <- other.count() == 1
+	}
+	w := &Watcher{
+		Targets: []Target{{Notifier: bot, Wants: everything}, {Notifier: other, Wants: everything}},
+		Logf:    func(string, ...any) {},
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if !<-served {
+		t.Error("the other service got nothing while the bot was still being asked")
+	}
+	if bot.count() != 1 || other.count() != 1 {
+		t.Errorf("the bot took %d messages and the other service %d, want 1 and 1", bot.count(), other.count())
+	}
+}
+
+// Nobody wants a notification an hour late, and a service that refuses again
+// and again is not asked for ever: the waits it asks for may add up to two
+// minutes. What is given up is logged with the agent it was about.
+func TestANotificationIsGivenUpWhenTheWaitsAddUpToTooMuch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		bot   *refusing
+		asked int
+	}{
+		"one wait of ten minutes": {&refusing{refuse: []time.Duration{10 * time.Minute}}, 1},
+		"three waits of 50s":      {&refusing{refuse: []time.Duration{50 * time.Second, 50 * time.Second, 50 * time.Second}}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.bot.name = "bot"
+			var log logbook
+			w := &Watcher{Targets: []Target{{Notifier: tc.bot, Wants: everything}}, Logf: log.logf}
+			w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+			if tc.bot.count() != 0 {
+				t.Errorf("the service took %d messages, want none", tc.bot.count())
+			}
+			if len(tc.bot.budget) != tc.asked {
+				t.Errorf("the service was asked %d times, want %d", len(tc.bot.budget), tc.asked)
+			}
+			if got := log.String(); !strings.Contains(got, "gave up") || !strings.Contains(got, "core/t1") {
+				t.Errorf("the log does not say what was given up: %q", got)
+			}
+		})
+	}
+}
+
+// A refusal that asks for no time at all must not turn into an endless loop.
+func TestAServiceThatAlwaysRefusesIsNotAskedForEver(t *testing.T) {
+	bot := &refusing{fakeNotifier: fakeNotifier{name: "bot"}, always: true}
+	var log logbook
+	w := &Watcher{Targets: []Target{{Notifier: bot, Wants: everything}}, Logf: log.logf}
+	done := make(chan struct{})
+	go func() {
+		w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the service is still being asked")
+	}
+	if !strings.Contains(log.String(), "gave up") {
+		t.Errorf("the log does not say that it was given up: %q", log.String())
 	}
 }
