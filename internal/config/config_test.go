@@ -167,3 +167,39 @@ func TestTheSampleNamesTheSettingsThatDecideWhoMayAnswer(t *testing.T) {
 		}
 	}
 }
+
+// A Telegram notification is laid out for reading unless the plain one is
+// asked for: the way out when an app shows the rich layout badly.
+func TestTheTelegramLayoutIsRichUnlessPlainIsAsked(t *testing.T) {
+	telegram := "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\n"
+	for layout, plain := range map[string]bool{"": false, "layout = \"rich\"\n": false, "layout = \"plain\"\n": true} {
+		c, err := Load(write(t, telegram+layout))
+		if err != nil {
+			t.Fatalf("%q: %v", layout, err)
+		}
+		bot := c.Notify[0].Notifier().(*notify.Telegram)
+		if bot.Plain != plain || bot.Full() == plain {
+			t.Errorf("%q: plain = %v, takes the whole screen = %v", layout, bot.Plain, bot.Full())
+		}
+	}
+}
+
+func TestLayoutMistakesAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"is not rich or plain":        "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nlayout = \"fancy\"\n",
+		"layout is only for telegram": "[[notify]]\ntype = \"slack\"\nurl = \"x\"\nlayout = \"plain\"\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}
+
+func TestTheSampleSaysWhatTelegramGetsOfAScreen(t *testing.T) {
+	for _, words := range []string{"# layout = \"rich\"", "a picture of its screen", "more than screen_lines"} {
+		if !strings.Contains(Sample, words) {
+			t.Errorf("the sample config does not mention %q", words)
+		}
+	}
+}

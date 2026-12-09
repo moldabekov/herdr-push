@@ -54,6 +54,9 @@ type Notify struct {
 	// ReplyMachines lists the machines whose agents may be answered: "local"
 	// for the one that runs herdr-push, others by name, "*" for all.
 	ReplyMachines []string `toml:"reply_machines"`
+	// Layout is how a notification looks: "rich" (laid out for reading,
+	// with a picture of the screen) unless it says "plain".
+	Layout string `toml:"layout"`
 
 	// discord, slack, webhook
 	URL     string            `toml:"url"`
@@ -195,6 +198,9 @@ func (c *Config) check() error {
 		if err := n.checkReply(); err != nil {
 			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
 		}
+		if err := n.checkLayout(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
 		if n.Reply {
 			replies++
 		}
@@ -236,6 +242,25 @@ func (n *Notify) checkReply() error {
 	return n.checkMachines()
 }
 
+// The layouts of a Telegram notification.
+const (
+	layoutRich  = "rich"
+	layoutPlain = "plain"
+)
+
+// checkLayout checks how a service's notifications are to look.
+func (n *Notify) checkLayout() error {
+	switch {
+	case n.Layout == "":
+		return nil
+	case n.Type != "telegram":
+		return errors.New("layout is only for telegram")
+	case n.Layout != layoutRich && n.Layout != layoutPlain:
+		return fmt.Errorf("layout: %q is not rich or plain", n.Layout)
+	}
+	return nil
+}
+
 // checkMachines checks where replies may act. Left out, that is the machine
 // that runs herdr-push and no other: a Telegram account that can answer is a
 // keyboard for every machine herdr reaches.
@@ -259,7 +284,7 @@ func (n *Notify) checkMachines() error {
 func (n Notify) Notifier() notify.Notifier {
 	switch n.Type {
 	case "telegram":
-		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines}
+		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines, Plain: n.Layout == layoutPlain}
 	case "discord":
 		return &notify.Discord{URL: n.URL}
 	case "slack":
@@ -304,8 +329,10 @@ min_working = 30
 
 # Lines of the agent's screen to include, so you can see what it asks. 0 = none.
 # The screen can contain code and secrets: keep it low for services you share.
-# Only a Telegram chat with reply = true gets more of a prompt (30 lines at
-# least, unless this is 0), so that its choices can be shown as buttons.
+# Telegram gets more than screen_lines, unless this is 0. In its rich layout:
+# what the agent wrote last, and a picture of its screen (60 lines at most).
+# With reply = true: at least 30 lines of a prompt, so that its choices can
+# be shown as buttons. Every other service gets screen_lines and no more.
 screen_lines = 8
 
 # Uncomment the services you use. Several can be on at once.
@@ -317,6 +344,7 @@ screen_lines = 8
 # reply = false                     # true: reply to a notification to answer that agent
 # reply_machines = ["local"]        # where a reply may act: this machine; add others by name, or "*"
 # allowed_users = ["123456789"]     # needed in a group chat: the Telegram user ids that may answer
+# layout = "rich"                   # "plain": text and screen_lines lines of the screen, no picture
 
 # [[notify]]
 # type = "discord"
