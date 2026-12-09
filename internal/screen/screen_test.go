@@ -29,18 +29,6 @@ func TestCleanDropsTrailingSpacesAndRunsOfBlankLines(t *testing.T) {
 	}
 }
 
-func TestTheWidthOfAScreenIsItsWidestLine(t *testing.T) {
-	if got := Width(fixture(t, "bash")); got != 200 {
-		t.Errorf("Width of the sample = %d, want 200", got)
-	}
-	if got := Width("ab\nabcd"); got != 4 {
-		t.Errorf("Width = %d, want 4", got)
-	}
-	if got := Width("────"); got != 4 {
-		t.Errorf("Width = %d, want 4: it counts characters, not bytes", got)
-	}
-}
-
 func TestALineOfDashesIsARule(t *testing.T) {
 	cases := []struct {
 		line       string

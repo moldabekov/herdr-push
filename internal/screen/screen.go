@@ -9,8 +9,6 @@ package screen
 import (
 	"strings"
 	"unicode/utf8"
-
-	"github.com/yatping/herdr-push/internal/cells"
 )
 
 // Clean returns a screen as text to show: no trailing spaces, a run of blank
@@ -28,17 +26,6 @@ func Clean(raw string) string {
 		out = out[:n-1]
 	}
 	return strings.Join(out, "\n")
-}
-
-// Width is how wide the terminal of a screen is, as far as the screen
-// tells: the length of its widest line, in cells. A program that draws a
-// line across the whole terminal gives the true width.
-func Width(raw string) int {
-	width := 0
-	for _, line := range strings.Split(raw, "\n") {
-		width = max(width, cells.Width(strings.TrimRight(line, " \t\r")))
-	}
-	return width
 }
 
 const (

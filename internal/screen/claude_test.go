@@ -195,8 +195,10 @@ func TestAPanelAtTheRightIsLeftOutOfAFinishedTurn(t *testing.T) {
 		para("You picked Postgres, so that is the database named in the project. The file still passes gofmt and go vet."),
 		list("Ran mkdir -p build && date > build/stamp.txt, creating build/stamp.txt", "Added // Database: Postgres as line 1 of main.go"),
 	)
-	if w := Width(v.Rest); w > 110 {
-		t.Errorf("the screen to show is %d characters wide, want the left side only (110)", w)
+	for _, line := range strings.Split(v.Rest, "\n") {
+		if w := cells.Width(line); w > 110 {
+			t.Errorf("a line of the screen to show is %d cells wide, want the left side only (110): %q", w, line)
+		}
 	}
 }
 
