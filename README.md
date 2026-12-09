@@ -84,11 +84,20 @@ Only changes notify. Starting herdr-push does not replay what is already on scre
 
 Every prompt notifies, also the second one a few seconds after the first, and a new question from an agent that never stopped waiting. A repeated `done` or `error` for the same agent is quiet for `cooldown` seconds (default 10). A finished turn notifies only when the agent worked on it for at least `min_working` seconds (default 30, waiting for you included), so quick answers you watched come in stay quiet. Set `min_working = 0` to hear about every turn.
 
-Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it did. Set `screen_lines = 0` to send no screen at all, for example for services you share with others: the screen can show code or secrets. One service gets more: a Telegram chat with `reply = true` gets at least 30 lines of a prompt it can answer, so the question and all its choices are on the message. Every other service gets `screen_lines` and no more.
+Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it did. Set `screen_lines = 0` to send no screen at all, for example for services you share with others: the screen can show code or secrets.
+
+One service gets more than `screen_lines`, unless that is 0: Telegram.
+
+- In its rich layout (the default) it gets what the agent wrote last and a picture of the agent's screen, 60 lines at most. See "What a notification shows" below.
+- With `reply = true` it gets at least 30 lines of a prompt it can answer, so the question and all its choices are on the message.
+
+Every other service gets `screen_lines` and no more. So does Telegram with `layout = "plain"` and without `reply = true`.
 
 After the connection to herdr was interrupted, herdr-push compares the new state with what it knew and tells you what changed in between.
 
 Each service gets its notification on its own: a service that is slow does not hold up the others.
+
+A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That happens when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so. A notification that left and got no answer is not sent again, because it may have arrived.
 
 ## Services
 
@@ -107,7 +116,25 @@ chat_id = "123456789"
 reply = true                    # optional, see "Reply from Telegram"
 # reply_machines = ["local"]    # where a reply may act; this machine unless you list others
 # allowed_users = ["123456789"] # needed when chat_id is a group
+# layout = "plain"              # text and the screen as it is, see below
 ```
+
+#### What a notification shows
+
+A Telegram notification is laid out for reading on a phone:
+
+- a heading: which agent, and what happened
+- what the agent wrote last, as text
+- for a prompt: the command it wants to run or the change it wants to make, as code; then the question, and what each choice means where the screen says so
+- **Full screen**: a picture of the agent's screen, folded away. It is open when nothing else on the message shows what is asked.
+
+A prompt and an error ring. A finished turn arrives without a sound.
+
+herdr-push reads these parts out of the screen, and it only knows how Claude Code draws one. For every other agent, and for a Claude Code screen it does not recognise, the message has the heading, herdr's own line about the agent and the picture, opened. Nothing is guessed. The buttons under a prompt do not depend on this: they are read the same way for every agent, see "Reply from Telegram".
+
+The picture is 80 characters wide. Longer lines are wrapped, so a wide terminal stays readable on a phone.
+
+When Telegram refuses a message in this layout, the same notification goes out in the plain one: text, and the screen as it is. `layout = "plain"` sends every notification that way, with `screen_lines` lines of the screen and no picture. Use it if your Telegram app shows the rich layout badly.
 
 Telegram refuses messages from a bot that sends too many at once: it allows about one a second in one chat, and 20 a minute in a group. When that happens, herdr-push waits as long as Telegram says and sends the message then. Messages that wait together leave one second apart. A notification is given up when Telegram asks for more than two minutes of waiting in all, or keeps refusing it; the log says which notification. A prompt that arrives late this way may be about a question the agent no longer asks: its buttons then press nothing, and tapping one sends you the current screen.
 
@@ -176,13 +203,15 @@ With `reply = true` on the Telegram service you can answer agents from the chat.
 
 **When an agent asks something** (a `blocked` notification), the message has a button for every numbered choice that was read from its screen (`1 · Yes`, `2 · No`, …), plus **Esc** and **Read**. A tap presses that key in the agent. Replying to the message with the number does the same. There is no button for a choice that could not be read: you get Esc and Read, and `/keys` below.
 
+The message says what became of its prompt. After you answer from Telegram, its heading changes to **✓ … you chose 1 · Yes**. After `/keys` or `/type` it reads **✓ … answered from here**. When the agent goes on without an answer from Telegram, for example because you answered at the keyboard, the message loses its buttons and reads **◽ … no longer asked**. A message in the plain layout has no heading to change: a tap is confirmed by a message there.
+
 **When an agent does not wait for anything**, reply to any of its notifications with a sentence. It is typed into the agent and sent with Enter, as its next message.
 
 In a reply:
 
 - `/type your text` types text into what the agent asks and presses Enter. A plain reply is not typed into a prompt: each letter would be a key press in a dialog.
 - `/keys esc`, `/keys down enter` or `/keys ctrl+c` press keys.
-- `/read` shows the agent's screen now.
+- `/read` shows the agent's screen now, in the same layout as a notification. You can reply to that message as to a notification.
 
 Anywhere, `/agents` lists agents and their state.
 
@@ -209,7 +238,7 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 
 ### What remains
 
-- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. Bot chats are not end-to-end encrypted. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
+- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
 - **Your Telegram account is the key.** Whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, keep the token out of the config file (`token = "${TELEGRAM_BOT_TOKEN}"`), and list only the machines you want to answer from a phone.
 - **There is a moment between the check and the key press.** `hc keys` has no "only if it still asks this" option, so an agent that changes its prompt in that moment gets the key. The checks above make that moment short; they cannot remove it.
 - **Six lines are not everything.** Two prompts with the same choices and the same six lines above them look the same to herdr-push. A prompt without numbered choices cannot be compared with the screen at all; for it, the first two checks are all there is.
@@ -264,6 +293,8 @@ Remote machines that herdr-core manages show up like local ones, with addresses 
 ## Status
 
 This is early. The herdr app path was tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The rules in "What a reply can and cannot do" came after that. They are covered by tests that run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal, and have not yet been run against a live bot. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
+
+The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns. Other agents get the picture only.
 
 Not supported yet:
 
