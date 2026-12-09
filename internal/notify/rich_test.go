@@ -589,3 +589,58 @@ func TestTheKeptBodyLeavesOutHowToAnswer(t *testing.T) {
 		t.Errorf("kept: %s", sent.Body)
 	}
 }
+
+// Claude Code can show a panel beside its prompt, with a border down every
+// line of the prompt. The message must read as if the panel were not there.
+func TestAPromptBesideAPanelIsLaidOutLikeOneWithout(t *testing.T) {
+	bot, _ := richly(t)
+	m := about(t, "blocked", "panel-bash")
+	m.Msg = "approve Bash: mkdir -p out && date > out/stamp.txt"
+	l := bot.Layout(m, true)
+	inOrder(t, page(l),
+		`<pre><code class="language-bash">mkdir -p out &amp;&amp; date &gt; out/stamp.txt</code></pre>`,
+		`<details><summary>Full screen</summary>`,
+		"<p><b>Do you want to proceed?</b></p>",
+	)
+	if strings.Contains(page(l), "│") || strings.Contains(page(l), "files changed") {
+		t.Errorf("the panel or its border is in the message:\n%s", page(l))
+	}
+	if len(l.Rows) != 5 || l.Rows[0][0].Text != "1 · Yes" || l.Rows[0][0].Style != "success" || l.Rows[3][0].Text != "4 · No" || l.Rows[3][0].Style != "danger" {
+		t.Errorf("rows %+v", l.Rows)
+	}
+}
+
+func TestAFinishedTurnBesideAPanelShowsWhatWasSaid(t *testing.T) {
+	bot, _ := richly(t)
+	m := about(t, "done", "panel-done")
+	m.Kind, m.Msg = "", ""
+	l := bot.Layout(m, true)
+	want := "<p>You picked Postgres, so that is the database named in the project. The file still passes gofmt and go vet.</p>" +
+		"<ul><li>Ran mkdir -p build &amp;&amp; date &gt; build/stamp.txt, creating build/stamp.txt</li><li>Added // Database: Postgres as line 1 of main.go</li></ul>"
+	if !strings.Contains(l.Body, want) || strings.Contains(page(l), "│") {
+		t.Errorf("body:\n%s", l.Body)
+	}
+}
+
+// Opening or closing the panel between a notification and its answer must
+// not make the answer be refused: the prompt is the same.
+func TestAPromptReadsTheSameBesideAPanelAndWithoutIt(t *testing.T) {
+	beside := sample(t, "panel-bash")
+	var alone []string
+	for _, line := range strings.Split(beside, "\n") {
+		if r := []rune(line); len(r) > 110 && r[110] == '│' {
+			line = strings.TrimRight(string(r[:110]), " ")
+		}
+		alone = append(alone, line)
+	}
+	p := ReadPrompt(herdr.Tail(beside, MinPromptLines))
+	if len(p.Options) != 4 || p.Options[0].Label != "1 · Yes" || p.Options[3].Label != "4 · No" || p.Question() != "Do you want to proceed?" {
+		t.Fatalf("read %+v", p)
+	}
+	if !p.Same(ReadPrompt(herdr.Tail(strings.Join(alone, "\n"), MinPromptLines))) {
+		t.Error("the prompt reads differently without its panel")
+	}
+	if notes := Notes(herdr.Tail(beside, MinPromptLines)); strings.Contains(notes["2"], "│") {
+		t.Errorf("a note carries the border: %q", notes["2"])
+	}
+}

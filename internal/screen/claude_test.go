@@ -162,3 +162,140 @@ func TestAnotherProgramIsNotRead(t *testing.T) {
 		}
 	}
 }
+
+// text joins everything a view says the agent wrote, a line each.
+func text(v View) string {
+	var lines []string
+	for _, b := range v.Said {
+		lines = append(lines, b.Lines...)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Claude Code can show a panel at the right of what it says: a diff, its
+// agents. The border between the two runs down every line. Neither the
+// border nor the panel is something the agent said.
+func TestAPanelAtTheRightIsLeftOutOfAFinishedTurn(t *testing.T) {
+	v := Read("claude-code", fixture(t, "panel-done"), false)
+	if !v.Known || len(v.Said) < 2 {
+		t.Fatalf("known %v with %d blocks; a screen with a panel must still be read", v.Known, len(v.Said))
+	}
+	said := text(v)
+	for _, alien := range []string{"│", "files changed", "/diff to close", "(untracked)"} {
+		if strings.Contains(said, alien) || strings.Contains(v.Rest, alien) {
+			t.Errorf("%q is in what the agent said or in the screen to show", alien)
+		}
+	}
+	// The turn ran tools and said things on the way. What it said last is
+	// its answer.
+	wantBlocks(t, v.Said,
+		para("You picked Postgres, so that is the database named in the project. The file still passes gofmt and go vet."),
+		list("Ran mkdir -p build && date > build/stamp.txt, creating build/stamp.txt", "Added // Database: Postgres as line 1 of main.go"),
+	)
+	if w := Width(v.Rest); w > 110 {
+		t.Errorf("the screen to show is %d characters wide, want the left side only (110)", w)
+	}
+}
+
+func TestAPanelAtTheRightIsLeftOutOfAPrompt(t *testing.T) {
+	v := Read("claude-code", fixture(t, "panel-bash"), true)
+	if !v.Known || v.Title != "Bash command" || v.Body != "mkdir -p out && date > out/stamp.txt" || v.Lang != "bash" {
+		t.Fatalf("known %v, title %q, body %q, lang %q", v.Known, v.Title, v.Body, v.Lang)
+	}
+	if strings.Contains(v.Rest, "│") || strings.Contains(v.Rest, "files changed") || !strings.Contains(v.Rest, " Do you want to proceed?\n ❯ 1. Yes\n") {
+		t.Errorf("the screen to show:\n%s", v.Rest)
+	}
+}
+
+// A table has borders too. It is what the agent wrote, and it never reaches
+// down to the frame: the line that says how long the turn took follows it.
+func TestATableTheAgentDrewIsNotAPanel(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	table := strings.Repeat("  │ name    │ state │\n", 12)
+	raw := "❯ go\n\n⏺ The agents:\n\n" + table + "\n✻ Baked for 2s\n\n" + rule + "\n❯ \n" + rule + "\n  status"
+	v := Read("claude-code", raw, false)
+	if !v.Known || strings.Count(v.Rest, "│ name    │ state │") != 12 {
+		t.Errorf("known %v; the table was cut:\n%s", v.Known, v.Rest)
+	}
+	if !strings.Contains(text(v), "│ name    │ state │") {
+		t.Errorf("the table is not in what the agent said:\n%s", text(v))
+	}
+}
+
+// A border on a few lines is no panel: too little to go by.
+func TestAFewLinesWithABorderAreNotAPanel(t *testing.T) {
+	rule := strings.Repeat("─", 40)
+	raw := "⏺ Done.   │\n  More.   │\n          │\n" + rule + "\n❯ \n" + rule
+	if v := Read("claude-code", raw, false); !v.Known || !strings.Contains(text(v), "Done.   │") {
+		t.Errorf("known %v, said %q", v.Known, text(v))
+	}
+}
+
+// What scrolled away before the panel opened has no border. The panel is
+// still one.
+func TestAPanelBelowOlderLinesWithoutABorderIsStillCut(t *testing.T) {
+	older := strings.Repeat("an older line of the transcript\n", 200)
+	v := Read("claude-code", older+fixture(t, "panel-done"), false)
+	if !v.Known || strings.Contains(text(v), "│") || !strings.Contains(text(v), "You picked Postgres") {
+		t.Errorf("known %v, said\n%s", v.Known, text(v))
+	}
+}
+
+// A character two cells wide is one character in the text of its line, so
+// the border stands one place further left there.
+func TestABorderMovedByAWideCharacterIsStillThePanels(t *testing.T) {
+	raw := fixture(t, "panel-done")
+	plain := "⏺ You picked Postgres, so that is the database named"
+	if !strings.Contains(raw, plain+" in the project.") {
+		t.Fatal("the fixture changed")
+	}
+	// As the terminal would hold it: the wide mark in place of two cells.
+	raw = strings.Replace(raw, plain+" in ", plain+"✅ in", 1)
+	raw = strings.Replace(raw, "go vet.  │", "go vet. │", 1)
+	v := Read("claude-code", raw, false)
+	if !v.Known || strings.Contains(text(v), "│") || !strings.Contains(text(v), "named✅ inthe project. The file still passes gofmt and go vet.") {
+		t.Errorf("known %v, said\n%s", v.Known, text(v))
+	}
+}
+
+// A turn is many steps: the agent says what it will do, calls tools, and
+// says what came of it. A notification shows its last message, not the way
+// there.
+func TestOnlyTheAgentsLastMessageIsWhatItSaid(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	raw := "❯ go\n\n⏺ First I will look around.\n\n  And then decide.\n\n⏺ Update(main.go)\n  ⎿  Added 1 line\n\n" +
+		"⏺ Fixed it. The tests pass.\n\n  - one\n  - two\n\n✻ Baked for 2s\n\n" + rule + "\n❯ \n" + rule + "\n  status"
+	v := Read(claude, raw, false)
+	wantBlocks(t, v.Said, para("Fixed it. The tests pass."), list("one", "two"))
+}
+
+// Claude Code folds tool calls away into one line: "Ran 1 shell command".
+// It stands like a paragraph of the agent's, and is none.
+func TestAFoldedToolCallIsNotWhatTheAgentSaid(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	raw := "❯ go\n\n⏺ Let me check the tests first.\n\n  Ran 1 shell command\n\n  Ran 3 tests. All of them pass.\n\n  Read 1 file, ran 2 shell commands\n\n" +
+		rule + "\n Bash command\n make\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+	v := Read(claude, raw, true)
+	wantBlocks(t, v.Said, para("Let me check the tests first."), para("Ran 3 tests. All of them pass."))
+}
+
+// Beside a panel, text wraps at the panel's border and not at the edge of
+// the terminal.
+func TestTextBesideAPanelWrapsAtThePanelsEdge(t *testing.T) {
+	left := []string{
+		"❯ go",
+		"",
+		"⏺ aaaa bbbb cccc dddd eeee ffff gggg hhh",
+		"  iiii jjjj.",
+		"",
+		"✻ Baked for 2s",
+		"",
+	}
+	var lines []string
+	for _, l := range left {
+		lines = append(lines, l+strings.Repeat(" ", 42-len([]rune(l)))+"│ a panel")
+	}
+	rule := strings.Repeat("─", 80)
+	v := Read(claude, strings.Join(lines, "\n")+"\n"+rule+"\n❯ \n"+rule+"\n  status", false)
+	wantBlocks(t, v.Said, para("aaaa bbbb cccc dddd eeee ffff gggg hhh iiii jjjj."))
+}

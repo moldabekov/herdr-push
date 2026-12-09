@@ -13,6 +13,8 @@ import (
 // dialog under one rule: a title, sometimes a command or a diff between two
 // dashed rules, the question and its choices.
 //
+// A panel may stand at the right of all that, see pane.
+//
 // Above either is the transcript. A line that starts in the first column
 // starts something: "❯ " what the person wrote, "⏺ " what the agent wrote or
 // a tool it called, anything else a note of the program. What belongs to it
@@ -28,18 +30,28 @@ var (
 	agentMarks = []string{"⏺ ", "● "}
 	// toolCall is a tool the agent called, shown by name: "⏺ Update(main.go)".
 	toolCall = regexp.MustCompile(`^[⏺●] \w+\(.*\)$`)
+	// toolsFolded is the line tool calls are folded away into: "Ran 1 shell
+	// command", "Read 1 file, ran 2 shell commands". No sentence: it has a
+	// count after its first word and ends without a full stop.
+	toolsFolded = regexp.MustCompile(`^\s*[A-Z][a-z]+ \d+ [a-z ]+(?:, [a-z]+ \d+ [a-z ]+)*$`)
 	// listItem is the mark that starts an item of a list.
 	listItem = regexp.MustCompile(`^(?:[-*•]|\d+[.)])\s+`)
 )
 
 func readClaude(raw string, asks bool) View {
-	clean := Clean(raw)
-	lines := strings.Split(clean, "\n")
+	// Text wraps at the width of the screen, or of what is left of a panel.
+	width := Width(raw)
+	lines, left, beside := pane(strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n"))
+	if beside {
+		width = left
+	}
+	clean := Clean(strings.Join(lines, "\n"))
+	lines = strings.Split(clean, "\n")
 	cut, ok := frame(lines, asks)
 	if !ok {
-		return View{Rest: clean}
+		return View{Rest: Clean(raw)} // as it is, panel and all
 	}
-	v := View{Known: true, Rest: clean, Said: said(lines[:cut], Width(raw))}
+	v := View{Known: true, Rest: clean, Said: said(lines[:cut], width)}
 	if !asks {
 		v.Rest = Clean(strings.Join(lines[:cut], "\n"))
 		return v
@@ -116,7 +128,13 @@ func undent(lines []string) string {
 	return Clean(strings.Join(out, "\n"))
 }
 
-// said returns what the agent wrote after the person's last message.
+// said returns the agent's last message: what it wrote last after the
+// person's last message. A turn has many steps, and what the agent said on
+// the way is not what it ends with.
+//
+// The message starts at the agent's last mark that is no tool call, and goes
+// on in the indented paragraphs after it. An indented paragraph further up
+// may be the rest of the person's own message.
 func said(transcript []string, width int) []Block {
 	last := 0
 	for i, line := range transcript {
@@ -124,14 +142,20 @@ func said(transcript []string, width int) []Block {
 			last = i
 		}
 	}
+	ps := paragraphs(transcript[last:])
+	start := -1
+	for i, p := range ps {
+		if agents(p[0]) && !tool(p) {
+			start = i
+		}
+	}
+	if start < 0 {
+		return nil
+	}
 	var out []Block
-	started := false
-	for _, p := range paragraphs(transcript[last:]) {
-		started = started || agents(p[0])
-		// Before the agent's first mark, an indented paragraph may be the
-		// rest of the person's own message.
-		if !started || !strings.HasPrefix(p[0], " ") && !agents(p[0]) || tool(p) {
-			continue
+	for _, p := range ps[start:] {
+		if !strings.HasPrefix(p[0], " ") && !agents(p[0]) || tool(p) {
+			continue // a note of the program, or a tool call
 		}
 		out = append(out, blocks(p, width)...)
 	}
@@ -150,7 +174,7 @@ func agents(line string) bool {
 
 // tool reports whether a paragraph shows a tool call or its result.
 func tool(p []string) bool {
-	if toolCall.MatchString(p[0]) {
+	if toolCall.MatchString(p[0]) || len(p) == 1 && toolsFolded.MatchString(p[0]) {
 		return true
 	}
 	for _, line := range p {

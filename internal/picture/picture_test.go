@@ -124,7 +124,7 @@ func TestOnlyTheLastLinesAreDrawn(t *testing.T) {
 }
 
 func TestEveryCharacterOfTheSampleScreensCanBeDrawn(t *testing.T) {
-	asks := map[string]bool{"trust": true, "bash": true, "edit": true, "question": true, "narrow": true, "done": false}
+	asks := map[string]bool{"trust": true, "bash": true, "edit": true, "question": true, "narrow": true, "done": false, "panel-bash": true, "panel-done": false}
 	for name, ask := range asks {
 		raw, err := os.ReadFile("../screen/testdata/claude-code/" + name + ".txt")
 		if err != nil {
