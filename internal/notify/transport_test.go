@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -190,5 +191,72 @@ func TestARefusedRichMessageNamesItsMethod(t *testing.T) {
 	var refusal *RateLimited
 	if !errors.As(err, &refusal) || refusal.Method != "sendRichMessage" {
 		t.Errorf("got %v, want a refusal that names sendRichMessage", err)
+	}
+}
+
+// A message can be lost on the way to Telegram before any of it was sent:
+// no connection, or a connection that never got as far as carrying it.
+// Nothing arrived then, so the same message may go out again, and the
+// error says so.
+func TestARequestThatNeverLeftSaysSo(t *testing.T) {
+	// A port nobody listens on.
+	err := (&Telegram{Token: testToken, ChatID: "1", API: "http://127.0.0.1:1"}).Call(context.Background(), "sendMessage", map[string]any{}, nil)
+	var unsent *NotSent
+	if !errors.As(err, &unsent) {
+		t.Errorf("no connection: %v is not reported as a request that never left", err)
+	}
+	if err != nil && strings.Contains(err.Error(), testToken) {
+		t.Errorf("the error shows the token: %v", err)
+	}
+	// A server that accepts the connection and never answers the handshake,
+	// as a route that loses packets does.
+	silent, lerr := net.Listen("tcp", "127.0.0.1:0")
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	defer func() { _ = silent.Close() }()
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err = (&Telegram{Token: testToken, ChatID: "1", API: "https://" + silent.Addr().String()}).Call(ctx, "sendMessage", map[string]any{}, nil)
+	if !errors.As(err, &unsent) {
+		t.Errorf("a handshake that never ends: %v is not reported as a request that never left", err)
+	}
+}
+
+// Once a request is on its way nobody knows whether it arrived. Sending it
+// again could show a prompt twice.
+func TestARequestThatLeftIsNotSaidToBeUnsent(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done() // it arrived, and no answer comes
+	}))
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := (&Telegram{Token: testToken, ChatID: "1", API: s.URL}).Call(ctx, "sendMessage", map[string]any{"text": "x"}, nil)
+	var unsent *NotSent
+	if err == nil || errors.As(err, &unsent) {
+		t.Errorf("got %v; a request that left must fail without saying it never left", err)
+	}
+}
+
+// A handshake that stalls must be given up while the send still has time
+// left: the message then goes again on a new connection.
+func TestAStalledHandshakeIsGivenUpBeforeASendRunsOutOfTime(t *testing.T) {
+	tr, ok := Client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("the client's transport is %T, want one with a time for the handshake", Client.Transport)
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > DefaultTimeout/2 {
+		t.Errorf("a handshake gets %s of the %s a request has", tr.TLSHandshakeTimeout, DefaultTimeout)
 	}
 }

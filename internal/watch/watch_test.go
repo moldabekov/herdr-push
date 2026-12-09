@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -899,5 +900,125 @@ func TestLosingTheStreamIsNotReportedAsAChange(t *testing.T) {
 	defer mu.Unlock()
 	if len(revs) != 1 || revs[0] != 1 {
 		t.Errorf("changes reported at revisions %v, want only the first sight: nobody knows what a lost agent does", revs)
+	}
+}
+
+// flaky is a notifier whose first sends fail with the errors it was given.
+type flaky struct {
+	fakeNotifier
+	errs  []error
+	calls int
+}
+
+func (f *flaky) Send(ctx context.Context, m notify.Message) (notify.Sent, error) {
+	f.mu.Lock()
+	n := f.calls
+	f.calls++
+	f.mu.Unlock()
+	if n < len(f.errs) {
+		return notify.Sent{}, f.errs[n]
+	}
+	return f.fakeNotifier.Send(ctx, m)
+}
+
+// A notification that never left the machine has not arrived, so sending it
+// again cannot show it twice. A prompt must not be lost to one bad
+// connection.
+func TestANotificationThatNeverLeftIsSentAgain(t *testing.T) {
+	unsent := &notify.NotSent{Err: errors.New("api.telegram.org: net/http: TLS handshake timeout")}
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{unsent, unsent}}
+	var logged []string
+	delivered := 0
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		OnSent:  func(Delivery) { delivered++ },
+		Logf:    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+		sleep:   func(context.Context, time.Duration) error { return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != 3 || len(n.got) != 1 || delivered != 1 {
+		t.Errorf("%d sends, %d arrived, %d delivered; want the third send to arrive", n.calls, len(n.got), delivered)
+	}
+	if all := strings.Join(logged, "\n"); strings.Count(all, "sending it again") != 2 {
+		t.Errorf("log = %q, want both failures and that it is sent again", all)
+	}
+}
+
+func TestANotificationThatKeepsNotLeavingIsGivenUp(t *testing.T) {
+	unsent := &notify.NotSent{Err: errors.New("no route to host")}
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{unsent, unsent, unsent, unsent, unsent, unsent}}
+	var logged []string
+	var paused []time.Duration
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+		sleep:   func(_ context.Context, d time.Duration) error { paused = append(paused, d); return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	// A machine that just woke up has no route for a few seconds. Sending
+	// again at once would use up every try before there is one.
+	if want := []time.Duration{unsentPause, 2 * unsentPause, 4 * unsentPause}; !slices.Equal(paused, want) {
+		t.Errorf("waited %v between the sends, want %v", paused, want)
+	}
+	if n.calls != maxSends || len(n.got) != 0 {
+		t.Errorf("%d sends, want %d and no more", n.calls, maxSends)
+	}
+	if all := strings.Join(logged, "\n"); !strings.Contains(all, "gave up on blocked core/t1") {
+		t.Errorf("log = %q, want it to say the notification was given up", all)
+	}
+}
+
+// After a failure that says nothing about whether the message arrived, it
+// is not sent again: it may have arrived.
+func TestANotificationThatMayHaveArrivedIsNotSentAgain(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{errors.New("api.telegram.org: context deadline exceeded")}}
+	w := &Watcher{Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != 1 {
+		t.Errorf("%d sends, want one", n.calls)
+	}
+}
+
+// A service that refuses a message for sending too much waits itself, in the
+// time it is given. The watcher does not wait on top of that.
+func TestARefusedNotificationIsNotMadeToWaitTwice(t *testing.T) {
+	n := &refusing{fakeNotifier: fakeNotifier{name: "bot"}, refuse: []time.Duration{time.Millisecond}}
+	paused := 0
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(string, ...any) {},
+		sleep:   func(context.Context, time.Duration) error { paused++; return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.count() != 1 || paused != 0 {
+		t.Errorf("%d arrived after %d waits of the watcher's own; want one and none", n.count(), paused)
+	}
+}
+
+func TestAWatcherThatEndsWhileItWaitsSendsNoMore(t *testing.T) {
+	unsent := &notify.NotSent{Err: errors.New("no route to host")}
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{unsent, unsent}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &Watcher{Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+	w.sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel() // the watcher is stopped during the wait
+		return ctx.Err()
+	}
+	w.Notify(ctx, nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != 1 {
+		t.Errorf("%d sends, want none after the watcher ended", n.calls)
+	}
+}
+
+func TestAWaitEndsWhenItsTimeIsOverOrTheWatcherEnds(t *testing.T) {
+	w := &Watcher{}
+	if err := w.rest(context.Background(), time.Millisecond); err != nil {
+		t.Errorf("a wait that was not cut short: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := w.rest(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Errorf("a wait of a watcher that ended: %v, want it to end at once", err)
 	}
 }

@@ -72,6 +72,8 @@ type Watcher struct {
 	OnChange func(a herdr.Agent, rev uint64)
 	Logf     func(format string, args ...any)
 	Now      func() time.Time
+	// sleep replaces the wait before a notification is sent again, in tests.
+	sleep func(ctx context.Context, d time.Duration) error
 
 	mu    sync.Mutex
 	state map[string]string    // agent key -> last state
@@ -284,6 +286,10 @@ const (
 	// maxSends is how often one notification is handed to a service that
 	// keeps refusing it. The service may try more than once each time.
 	maxSends = 4
+	// unsentPause is the wait before a notification that never left the
+	// machine is sent again. It doubles with every try: a machine that just
+	// woke up, or changed networks, has no route for a few seconds.
+	unsentPause = 2 * time.Second
 )
 
 // Notify builds the message for an event and sends it to every target that
@@ -316,35 +322,79 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 	wg.Wait()
 }
 
-// deliver sends m to one service. A service that refuses the message for
-// sending too much is asked again with the time it wants on top, in which it
-// sends the message when it may. A notification is given up when the waits
-// add up to more than maxRateWait, or after maxSends refusals.
+// deliver sends m to one service. A send that failed is made again in two
+// cases only, see retry. A notification is given up when the waits add up to
+// more than maxRateWait, or after maxSends sends.
 func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a herdr.Agent, rev uint64) {
 	var wait, waited time.Duration
 	for try := 1; ; try++ {
 		sctx, cancel := context.WithTimeout(ctx, wait+sendTimeout)
 		s, err := t.Notifier.Send(sctx, m)
 		cancel()
-		var refusal *notify.RateLimited
-		switch {
-		case err == nil:
+		if err == nil {
 			w.logf("%s: %s %s (%s)", t.Notifier.Name(), m.Event, a.Key(), m.Where)
 			if w.OnSent != nil {
 				w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
 			}
 			return
-		case !errors.As(err, &refusal):
+		}
+		next, ok := retry(err, try)
+		if !ok || ctx.Err() != nil {
 			w.logf("%s: %s %s: %v", t.Notifier.Name(), m.Event, a.Key(), err)
 			return
 		}
-		wait = max(refusal.After, 0)
-		waited += wait
+		wait = next.wait
+		waited += next.wait + next.pause
 		if try == maxSends || waited > maxRateWait {
 			w.logf("%s: gave up on %s %s after %d tries: %v", t.Notifier.Name(), m.Event, a.Key(), try, err)
 			return
 		}
 		w.logf("%s: %s %s: %v; sending it again then", t.Notifier.Name(), m.Event, a.Key(), err)
+		if w.rest(ctx, next.pause) != nil {
+			return // the watcher ended
+		}
+	}
+}
+
+// again is how a send that failed is made once more: after pause, and with
+// wait more time, in which the service holds the message until it may go.
+type again struct{ pause, wait time.Duration }
+
+// retry reports whether the send that failed with err, the try-th of its
+// notification, may be made again, and how.
+//
+// A service that refused the message for sending too much says how long: it
+// is asked again with that time on top, and waits itself. A message that
+// never left the machine goes again after a pause. After every other
+// failure the message may have arrived, and sending it again could show a
+// prompt twice.
+func retry(err error, try int) (again, bool) {
+	var refusal *notify.RateLimited
+	if errors.As(err, &refusal) {
+		return again{wait: max(refusal.After, 0)}, true
+	}
+	var unsent *notify.NotSent
+	if errors.As(err, &unsent) {
+		return again{pause: unsentPause << (try - 1)}, true
+	}
+	return again{}, false
+}
+
+// rest waits for d. It returns ctx's error if ctx ends first.
+func (w *Watcher) rest(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if w.sleep != nil {
+		return w.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

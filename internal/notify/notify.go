@@ -13,6 +13,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"slices"
@@ -118,7 +119,30 @@ type Answerer interface {
 // Client is the HTTP client notifiers use. It has no timeout of its own:
 // each request takes its deadline from its context, because a Telegram long
 // poll waits far longer than a notification should.
-var Client = &http.Client{}
+var Client = &http.Client{Transport: transport()}
+
+// handshakeTimeout is how long a connection may take to become secure. A
+// route that loses packets stalls right there, and the request can be made
+// again on a new connection, see NotSent.
+const handshakeTimeout = 5 * time.Second
+
+func transport() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	t := base.Clone()
+	t.TLSHandshakeTimeout = handshakeTimeout
+	return t
+}
+
+// NotSent is the error of a request that never left: no connection was
+// made, or it failed before any of the request was written to it. Nothing
+// arrived, so the same request may be made again without arriving twice.
+type NotSent struct{ Err error }
+
+func (e *NotSent) Error() string { return e.Err.Error() }
+func (e *NotSent) Unwrap() error { return e.Err }
 
 // DefaultTimeout bounds a request whose context has no deadline.
 var DefaultTimeout = 15 * time.Second
@@ -151,7 +175,10 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 	if u, err := url.Parse(target); err == nil && u.Host != "" {
 		host = u.Host
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	// Once its headers are written, a request may have arrived.
+	var left atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { left.Store(true) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("bad URL for %s", host)
 	}
@@ -169,7 +196,11 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 		if errors.As(err, &uerr) {
 			err = uerr.Err // drop the URL that url.Error prints
 		}
-		return nil, fmt.Errorf("%s: %w", host, err)
+		err = fmt.Errorf("%s: %w", host, err)
+		if !left.Load() {
+			return nil, &NotSent{Err: err}
+		}
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
