@@ -700,3 +700,43 @@ func TestAPromptOfWideTextBesideAPanelThatChangedItselfIsNotAnswered(t *testing.
 		t.Fatalf("keys = %q, want nothing pressed: the command is another now", keys)
 	}
 }
+
+// A key press that failed may have arrived all the same: hc reported the
+// failure, not what the terminal got. So the person is not told that
+// nothing was pressed. When the screen could not even be checked, nothing
+// was tried, and that is said.
+func TestAFailedPressIsNotSaidToHavePressedNothing(t *testing.T) {
+	said := func(g *rig) string { return strings.Join(append(g.bot.answers(), g.bot.lastText()), " | ") }
+	t.Run("a tap", func(t *testing.T) {
+		g := newRichRig(t)
+		note := g.asks(askLs)
+		g.backend.keysErr = errors.New("hc keys: timed out")
+		g.do(tap(1, 123, "key:1", note))
+		if got := said(g); !strings.Contains(got, "Couldn't press it: hc keys: timed out") || strings.Contains(got, "Nothing was pressed") {
+			t.Errorf("the person was told %q", got)
+		}
+	})
+	t.Run("a typed choice", func(t *testing.T) {
+		g := newRichRig(t)
+		note := g.asks(askLs)
+		g.backend.keysErr = errors.New("hc keys: timed out")
+		g.do(msg(1, 123, "1", note))
+		if got := said(g); !strings.Contains(got, "Couldn't press it: hc keys: timed out") || strings.Contains(got, "Nothing was pressed") {
+			t.Errorf("the person was told %q", got)
+		}
+	})
+	t.Run("a screen that could not be checked", func(t *testing.T) {
+		g := newRichRig(t)
+		note := g.asks(askLs)
+		g.backend.mu.Lock()
+		g.backend.readErr = errors.New("hc read: timed out")
+		g.backend.mu.Unlock()
+		g.do(tap(1, 123, "key:1", note))
+		if got := said(g); !strings.Contains(got, "Nothing was pressed: couldn't check its screen") {
+			t.Errorf("the person was told %q", got)
+		}
+		if _, keys := g.backend.typed(); keys != "" {
+			t.Errorf("keys = %q", keys)
+		}
+	})
+}

@@ -127,7 +127,21 @@ const (
 	// notAnswered heads a message whose answer failed. It does not say that
 	// nothing was pressed: a press that failed may have arrived.
 	notAnswered = "not answered from here · reply /read"
+	// What a person is told when an answer failed: before a key was
+	// pressed, or by pressing it.
+	nothingPressed = "Nothing was pressed"
+	pressFailed    = "Couldn't press it"
 )
+
+// unpressed says what became of a press that choose reported an error for.
+// A choice the message never offered was not pressed. Every other error is
+// hc's about the press itself, and such a press may have arrived.
+func unpressed(err error) string {
+	if errors.Is(err, errEarlier) {
+		return nothingPressed
+	}
+	return pressFailed
+}
 
 // chose says which choice was pressed, for a heading.
 func chose(key, name string) string {
@@ -750,10 +764,12 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.dropButtons(ctx, note)
 		return
 	}
-	name := ""
+	name, what := "", nothingPressed
 	p, err := t.claim(ctx, note, s)
 	if err == nil {
-		name, err = t.choose(ctx, s, p, k)
+		if name, err = t.choose(ctx, s, p, k); err != nil {
+			what = unpressed(err)
+		}
 	}
 	switch {
 	case errors.Is(err, errEarlier):
@@ -761,7 +777,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.retire(ctx, note, goneNow)
 		t.again(ctx, note, s.agent.Key())
 	case err != nil:
-		t.answerTap(ctx, c, "Nothing was pressed: "+err.Error())
+		t.answerTap(ctx, c, what+": "+err.Error())
 		t.settle(ctx, note, markGone, notAnswered)
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
@@ -859,7 +875,7 @@ func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
 		return
 	}
 	if r.s.waits() {
-		if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, "Nothing was pressed") {
+		if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, nothingPressed) {
 			return
 		}
 	}
@@ -917,12 +933,14 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 		t.say(ctx, r.id, notATyping)
 		return
 	}
-	name := ""
+	name, what := "", nothingPressed
 	_, err := t.claim(ctx, r.note, r.s)
 	if err == nil {
-		name, err = t.choose(ctx, r.s, p, text)
+		if name, err = t.choose(ctx, r.s, p, text); err != nil {
+			what = unpressed(err)
+		}
 	}
-	if t.refused(ctx, r, true, err, "Nothing was pressed") {
+	if t.refused(ctx, r, true, err, what) {
 		return
 	}
 	t.settle(ctx, r.note, markAnswered, chose(text, name))
