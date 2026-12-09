@@ -239,7 +239,7 @@ func newRig(t *testing.T) *rig {
 		defer g.logMu.Unlock()
 		g.logged = append(g.logged, fmt.Sprintf(format, args...))
 	}
-	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	g.w = &watch.Watcher{
 		ScreenLines: 8,
 		Targets:     []watch.Target{{Notifier: bot, Wants: func(string) bool { return true }}},
@@ -910,7 +910,7 @@ func TestOnlyAnAllowedPersonCanAnswerInAGroup(t *testing.T) {
 	w := &watch.Watcher{}
 	w.Observe(t7("working"), true)
 	r := &Telegram{
-		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}},
+		Bot:          &notify.Telegram{Token: "x", ChatID: "-100500", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}},
 		AllowedUsers: []int64{owner},
 		Watcher:      w,
 		Backends:     map[string]herdr.Backend{"core": backend},
@@ -957,7 +957,7 @@ func TestInAPrivateChatTheSenderMustBeThePersonItBelongsTo(t *testing.T) {
 	w := &watch.Watcher{}
 	w.Observe(t7("working"), true)
 	r := &Telegram{
-		Bot:      &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}},
+		Bot:      &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}},
 		Watcher:  w,
 		Backends: map[string]herdr.Backend{"core": backend},
 		Logf:     func(string, ...any) {},

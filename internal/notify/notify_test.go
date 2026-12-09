@@ -60,7 +60,7 @@ func TestHeadline(t *testing.T) {
 
 func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":99}}`)
-	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	sent, err := tg.Send(context.Background(), blocked)
 	if err != nil || sent.ID != "99" {
 		t.Fatalf("Send = %+v, %v", sent, err)
@@ -84,7 +84,7 @@ func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 
 func TestTelegramReportsAPIErrors(t *testing.T) {
 	s, _ := server(t, `{"ok":false,"description":"Bad Request: chat not found"}`)
-	_, err := (&Telegram{Token: "x", ChatID: "1", API: s.URL}).Send(context.Background(), blocked)
+	_, err := (&Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true}).Send(context.Background(), blocked)
 	if err == nil || !strings.Contains(err.Error(), "chat not found") {
 		t.Fatalf("err = %v", err)
 	}
@@ -236,7 +236,7 @@ func TestOptionsReadsTheLastNumberedList(t *testing.T) {
 
 func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Screen = "Allow?\n❯ 1. Yes\n  2. No"
 	if _, err := tg.Send(context.Background(), m); err != nil {
@@ -316,7 +316,7 @@ func keyboard(t *testing.T, got *[]captured, n int) [][]Button {
 // answer to a prompt. A choice gets a button only when it was read.
 func TestThereIsNoButtonForAChoiceThatWasNotRead(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Screen = "Do you want to make this edit to main.go?"
 	if _, err := tg.Send(context.Background(), m); err != nil {
@@ -460,7 +460,7 @@ func TestMachinesAllowOnlyWhatIsListed(t *testing.T) {
 // says why.
 func TestANotificationFromAMachineWithoutRepliesOffersNone(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true, ReplyMachines: []string{"local"}}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Address = "prod/t3"
 	if _, err := tg.Send(context.Background(), m); err != nil {

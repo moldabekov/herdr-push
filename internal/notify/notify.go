@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -34,6 +35,9 @@ type Message struct {
 	Msg     string `json:"msg,omitempty"`
 	Screen  string `json:"screen,omitempty"` // the last lines of the agent's screen
 	Time    string `json:"time"`
+	// Full is the whole screen. Only a service that asks for it gets it,
+	// see Fuller, and it never leaves in a webhook.
+	Full string `json:"-"`
 }
 
 // Place names where an agent runs: its space and tab, then its address.
@@ -68,6 +72,8 @@ func (m Message) Headline() string {
 		return fmt.Sprintf("❌ %s · %s hit an error", where, name)
 	case "test":
 		return "🔔 herdr-push test"
+	case "look":
+		return fmt.Sprintf("👀 %s · %s", where, name)
 	default:
 		return fmt.Sprintf("✅ %s · %s is done", where, name)
 	}
@@ -88,6 +94,11 @@ func (m Message) Detail() string {
 // Sent identifies a delivered message, for services that can receive replies.
 type Sent struct {
 	ID string // e.g. the Telegram message id
+	// Body is a rich Telegram message without its heading, kept to edit the
+	// message later. It is empty for a plain one.
+	Body string
+	// Photo is the file id of the message's picture, when it has one.
+	Photo string
 }
 
 // Notifier delivers messages to one service.
@@ -223,8 +234,14 @@ type Telegram struct {
 	ReplyMachines Machines
 	// Clock is the real time unless set (for tests).
 	Clock Clock
+	// Plain sends every message in the plain layout, never the rich one.
+	Plain bool
+	// Logf takes what the bot has to say; log.Printf unless set.
+	Logf func(format string, args ...any)
 
-	pace pace // holds messages back after Telegram refused one
+	pace      pace                         // holds messages back after Telegram refused one
+	plainOnly atomic.Bool                  // this Bot API was found to have no rich messages
+	draw      func(string) ([]byte, error) // picture.PNG unless set (for tests)
 }
 
 // Machines lists the machines whose agents may be answered: LocalMachine for
@@ -330,12 +347,20 @@ type Button struct {
 
 // SendWithButtons posts HTML text with rows of inline buttons.
 func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int64, rows [][]Button) (int64, error) {
+	return t.sendPlain(ctx, text, replyTo, rows, false)
+}
+
+// sendPlain is SendWithButtons that can also post without a sound.
+func (t *Telegram) sendPlain(ctx context.Context, text string, replyTo int64, rows [][]Button, silent bool) (int64, error) {
 	params := map[string]any{"chat_id": t.ChatID, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
 	if replyTo != 0 {
 		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
 	}
 	if len(rows) > 0 {
 		params["reply_markup"] = map[string]any{"inline_keyboard": rows}
+	}
+	if silent {
+		params["disable_notification"] = true
 	}
 	var res struct {
 		MessageID int64 `json:"message_id"`
@@ -474,8 +499,14 @@ func ReadPrompt(screen string) Prompt {
 // Options finds the numbered choices a screen offers, see ReadPrompt.
 func Options(screen string) []Option { return ReadPrompt(screen).Options }
 
+// Send sends a notification, see Post.
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
-	answers := t.Answers(m.Address)
+	return t.Post(ctx, m, 0)
+}
+
+// postPlain sends a notification in the plain layout: HTML text with the
+// screen as it is. A finished turn arrives without a sound.
+func (t *Telegram) postPlain(ctx context.Context, m Message, answers bool, replyTo int64) (Sent, error) {
 	var rows [][]Button
 	if answers && m.Event == "blocked" {
 		rows = Buttons(m)
@@ -485,7 +516,7 @@ func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
 		// Without this line, a message with no buttons looks like a bug.
 		text += "\n<i>" + html.EscapeString(RepliesOff(m.Address)) + "</i>"
 	}
-	id, err := t.SendWithButtons(ctx, text, 0, rows)
+	id, err := t.sendPlain(ctx, text, replyTo, rows, m.Event == "done")
 	if err != nil {
 		return Sent{}, err
 	}
