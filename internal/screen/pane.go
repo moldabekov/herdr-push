@@ -1,6 +1,10 @@
 package screen
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/yatping/herdr-push/internal/cells"
+)
 
 // Claude Code can show a panel at the right of what it says: a diff, its
 // agents. A border runs between the two on every line, down to the frame, or
@@ -9,22 +13,21 @@ import "strings"
 const (
 	paneBorder   = '│'
 	minPaneLines = 5 // fewer lines with a border prove no panel
-	// minPaneLeft is the least room a panel leaves at its left. A quote or
-	// a file tree the agent drew has its border nearer to the edge.
+	// minPaneLeft is the least room a panel leaves at its left, in cells.
+	// A quote or a file tree the agent drew has its border nearer to the
+	// edge.
 	minPaneLeft = 20
-	// wideSlack is how many places left of its column a border may stand.
-	// A character two cells wide moves everything after it one place left
-	// in the text of its line.
-	wideSlack = 4
 )
 
 // pane returns the lines of a screen without a panel at their right, and the
 // width of what is left. For a screen without a panel ok is false and the
 // lines are as they were.
 //
-// A border is a panel's when it stands in one column, minPaneLeft or more
-// from the left, on minPaneLines lines in a row at least, and ends where the
-// frame begins or the screen ends. A table the agent drew has borders too,
+// A border is a panel's when it stands in one cell of the terminal,
+// minPaneLeft or more from the left, on minPaneLines lines in a row at
+// least, and ends where the frame begins or the screen ends. The cell is
+// what counts, not the place in the text of a line: wide characters left
+// of the border move it there (see package cells). A table the agent drew has borders too,
 // but text follows it. Lines further
 // up may be without the border: they scrolled away before the panel opened.
 func pane(lines []string) (left []string, width int, ok bool) {
@@ -57,17 +60,20 @@ func pane(lines []string) (left []string, width int, ok bool) {
 	return left, col, true
 }
 
-// borderColumn returns the column most lines have a border in, of those that
+// borderColumn returns the cell most lines have a border in, of those that
 // leave room at their left, or -1.
 func borderColumn(lines []string) int {
 	count := map[int]int{}
 	for _, line := range lines {
-		col := 0
-		for _, r := range line {
+		if !strings.ContainsRune(line, paneBorder) {
+			continue
+		}
+		col, widths := 0, cells.Widths(line)
+		for i, r := range []rune(line) {
 			if r == paneBorder && col >= minPaneLeft {
 				count[col]++
 			}
-			col++
+			col += widths[i]
 		}
 	}
 	best := -1
@@ -79,16 +85,14 @@ func borderColumn(lines []string) int {
 	return best
 }
 
-// borderAt finds the border of a line: in column col, or a few places left
-// of it.
+// borderAt finds the border of a line in cell col: where it stands in the
+// runes of the line.
 func borderAt(line string, col int) (int, bool) {
-	r := []rune(line)
-	for at := col; at >= 0 && at >= col-wideSlack; at-- {
-		if at < len(r) && r[at] == paneBorder {
-			return at, true
-		}
+	at, ok := cells.At(line, col)
+	if !ok || []rune(line)[at] != paneBorder {
+		return 0, false
 	}
-	return 0, false
+	return at, true
 }
 
 // endsThePane reports whether what follows the last line with a border is

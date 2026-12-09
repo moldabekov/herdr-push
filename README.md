@@ -132,7 +132,7 @@ A prompt and an error ring. A finished turn arrives without a sound.
 
 herdr-push reads these parts out of the screen, and it only knows how Claude Code draws one. For every other agent, and for a Claude Code screen it does not recognise, the message has the heading, herdr's own line about the agent and the picture, opened. Nothing is guessed. The buttons under a prompt do not depend on this: they are read the same way for every agent, see "Reply from Telegram".
 
-The picture is 80 characters wide. Longer lines are wrapped, so a wide terminal stays readable on a phone.
+The picture is 80 cells wide. Longer lines are wrapped, so a wide terminal stays readable on a phone. A character takes the cells a terminal gives it: two for Chinese, Japanese and Korean writing and most emoji. The picture's font has no shapes for those. Each is drawn as `?` in its two cells, so the columns of the screen still line up.
 
 When Telegram refuses a message in this layout, the same notification goes out in the plain one: text, and the screen as it is. `layout = "plain"` sends every notification that way, with `screen_lines` lines of the screen and no picture. Use it if your Telegram app shows the rich layout badly.
 
@@ -294,7 +294,7 @@ Remote machines that herdr-core manages show up like local ones, with addresses 
 
 This is early. The herdr app path was tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The rules in "What a reply can and cannot do" came after that. They are covered by tests that run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal, and have not yet been run against a live bot. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
 
-The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns, with and without a side panel. Answering from a rich message, and the change of its heading after that, are covered by tests against a fake Telegram API and were not yet seen end to end with a live bot. Other agents get the picture only.
+The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns, with and without a side panel. Answering from a rich message, and the change of its heading after that, are covered by tests against a fake Telegram API and were not yet seen end to end with a live bot. Other agents get the picture only. How many cells a character takes was measured on the terminal of hc 0.1.23, and where Claude Code breaks a line of wide characters was not measured: another terminal may count some characters differently, and a side panel is then not left out of that screen.
 
 Not supported yet:
 

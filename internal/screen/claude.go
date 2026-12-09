@@ -3,7 +3,8 @@ package screen
 import (
 	"regexp"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/yatping/herdr-push/internal/cells"
 )
 
 // What Claude Code draws, as of 2.1.340.
@@ -58,7 +59,7 @@ func readClaude(raw string, asks bool) View {
 	if !beside {
 		// The frame is as wide as the terminal is now. Older lines may
 		// be wider: the terminal was, when they were written.
-		width = utf8.RuneCountInString(strings.TrimSpace(lines[cut]))
+		width = cells.Width(strings.TrimSpace(lines[cut]))
 	}
 	v := View{Known: true, Rest: clean, Said: said(lines[:cut], width)}
 	if !asks {
@@ -251,8 +252,8 @@ func unwrap(p []string, width int) []string {
 			}
 		}
 		word, _, _ := strings.Cut(text, " ")
-		wrapped := i > 0 && above+1+utf8.RuneCountInString(word) > width && !listItem.MatchString(text)
-		above = utf8.RuneCountInString(raw)
+		wrapped := i > 0 && above+1+cells.Width(word) > width && !listItem.MatchString(text)
+		above = cells.Width(raw)
 		if wrapped {
 			out[len(out)-1] += " " + text
 			continue

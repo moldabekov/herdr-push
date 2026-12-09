@@ -7,8 +7,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"github.com/yatping/herdr-push/internal/cells"
 	"github.com/yatping/herdr-push/internal/screen"
 )
 
@@ -166,5 +168,98 @@ func TestAnEmptyScreenHasNoPicture(t *testing.T) {
 		if data, err := PNG(text); data != nil || err != nil {
 			t.Errorf("PNG(%q) = %d bytes, %v; want nothing", text, len(data), err)
 		}
+	}
+}
+
+// lit returns the first and the last column of row i that has a light pixel
+// right of a cell, or -1 and -1.
+func lit(t *testing.T, img image.Image, row, fromCell int) (first, last int) {
+	t.Helper()
+	first, last = -1, -1
+	least, _ := size(t, "x") // a picture of the least width: minColumns cells and its padding
+	c := (least - 2*pad) / minColumns
+	for x := pad + fromCell*c; x < img.Bounds().Max.X; x++ {
+		for y := pad + row*lineHeight; y < pad+(row+1)*lineHeight; y++ {
+			if r, g, b, _ := img.At(x, y).RGBA(); r > 0x8000 && g > 0x8000 && b > 0x8000 {
+				if first < 0 {
+					first = x
+				}
+				last = x
+			}
+		}
+	}
+	return first, last
+}
+
+// A terminal gives a wide character two cells, and none to a rune that
+// only changes the character before it. A picture that gave each one cell
+// would draw everything after it in the wrong place: a border of a panel
+// would not be a straight line any more.
+func TestWhatFollowsAWideCharacterIsDrawnInItsCell(t *testing.T) {
+	rows := []string{
+		strings.Repeat("a", 20) + "│",
+		strings.Repeat("漢", 10) + "│",
+		"😀🎉" + strings.Repeat(" ", 16) + "│",
+		"⚠\uFE0F e\u0301 👨\u200D👩\u200D👧" + strings.Repeat(" ", 13) + "│",
+	}
+	img := decode(t, strings.Join(rows, "\n"))
+	wantFirst, wantLast := lit(t, img, 0, 20)
+	if wantFirst < 0 {
+		t.Fatal("the border of the first row was not drawn")
+	}
+	for i := 1; i < len(rows); i++ {
+		if first, last := lit(t, img, i, 20); first != wantFirst || last != wantLast {
+			t.Errorf("row %d (%q): what stands in cell 20 is drawn at %d–%d, in the row of narrow text at %d–%d", i, rows[i], first, last, wantFirst, wantLast)
+		}
+	}
+}
+
+// A line is as long as its cells. One of wide characters is broken at half
+// as many of them, or its end would be outside the picture.
+func TestALineOfWideCharactersWrapsAtItsCells(t *testing.T) {
+	// Half of Columns fill the first line. The line that goes on is
+	// indented by two cells, so it holds one character less.
+	text := strings.Repeat("漢", Columns-1)
+	lines := wrap(text, Columns)
+	if len(lines) != 2 {
+		t.Fatalf("%d wide characters became %d lines, want 2: %q", Columns-1, len(lines), lines)
+	}
+	for _, l := range lines {
+		if cells.Width(l) > Columns {
+			t.Errorf("a line of %d cells in a picture of %d", cells.Width(l), Columns)
+		}
+	}
+	if got := strings.ReplaceAll(strings.Join(lines, ""), " ", ""); got != text {
+		t.Error("the lines do not hold the text any more")
+	}
+	wide, high := size(t, text)
+	full, one := size(t, strings.Repeat("x", Columns))
+	if wide != full || high != one+lineHeight {
+		t.Errorf("the picture is %d by %d pixels, want %d by %d: as wide as its columns, and two lines", wide, high, full, one+lineHeight)
+	}
+}
+
+// A character made of several runes is never broken in two.
+func TestACharacterOfSeveralRunesStaysWholeWhenALineIsBroken(t *testing.T) {
+	family := "👨\u200D👩\u200D👧"
+	for _, l := range wrap(strings.Repeat(family, Columns), Columns) {
+		if rest := strings.ReplaceAll(strings.TrimSpace(l), family, ""); rest != "" {
+			t.Fatalf("a line holds a part of a character: %q", rest)
+		}
+	}
+}
+
+// A character wider than the room a line has is not broken, and does not
+// stop the picture from being made: it stands on a line of its own.
+func TestACharacterWiderThanALineStillEndsTheWrapping(t *testing.T) {
+	done := make(chan []string, 1)
+	go func() { done <- wrap("漢字", 1) }()
+	select {
+	case lines := <-done:
+		if len(lines) != 2 || lines[0] != "漢" || lines[1] != "字" {
+			t.Errorf("lines = %q, want one character on each", lines)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wrapping a wide character into one cell never ends")
 	}
 }

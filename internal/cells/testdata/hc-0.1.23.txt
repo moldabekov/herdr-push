@@ -1,0 +1,26 @@
+aaaa                                    │ascii
+漢字漢字                                │cjk
+カタカナ                                │kana
+한국어                                  │hangul
+ＡＢＣ                                  │fullw
+😀🎉🚀                                  │emoji
+✔✘✓✕✖                                   │check
+⚠️                                      │warnvs
+⚠                                       │warn
+❤️                                      │heartvs
+👨‍👩‍👧                                      │zwj
+🇩🇪                                      │flag
+👍🏽                                      │skin
+éé                                      │combine
+§±°×                                    │ambig
+─━▶◆●⏺❯                                 │box
+→←↑↓⇒                                   │arrows
+1️⃣                                      │keycap
+★☆✻※                                    │stars
+⎿                                       │hook
+漢字漢字漢字漢字                        │cjk8
+😀🎉🚀✅🔥👀                            │emoji6
+✅ 完了しました 🎉 done                 │agent
+Привет, мир                             │cyrillic
+αβγ δεζ                                 │greek
+a漢b字c😀d                              │mixed

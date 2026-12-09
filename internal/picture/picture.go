@@ -13,6 +13,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/yatping/herdr-push/internal/cells"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gomono"
 	"golang.org/x/image/font/opentype"
@@ -106,8 +107,8 @@ func ruled(line string) (indent, length int, dashed, ok bool) {
 	return indent, length, dashed, true
 }
 
-// wrap breaks text into lines of at most cols characters. A line that goes
-// on is indented as the line it continues, and two more. A rule is cut, not
+// wrap breaks text into lines of at most cols cells. A line that goes on is
+// indented as the line it continues, and two more. A rule is cut, not
 // wrapped.
 func wrap(text string, cols int) []string {
 	var out []string
@@ -130,8 +131,11 @@ func wrapLine(line []rune, cols int) []string {
 	next := strings.Repeat(" ", min(indent+2, cols/2))
 	var out []string
 	prefix := ""
-	for len(prefix)+len(line) > cols {
-		room := cols - len(prefix)
+	for len(prefix)+cells.Width(string(line)) > cols {
+		room := fits(line, cols-len(prefix))
+		if room >= len(line) { // one character wider than the room: it cannot be broken
+			break
+		}
 		cut := room
 		for i := room; i > indent; i-- { // the last space the line still has room for
 			if line[i] == ' ' {
@@ -144,6 +148,20 @@ func wrapLine(line []rune, cols int) []string {
 		prefix, indent = next, 0
 	}
 	return append(out, prefix+string(line))
+}
+
+// fits returns how many runes of a line fit into room cells: one
+// character at least, so that breaking a line always ends. A character
+// made of several runes is not parted: the runes after its first take no
+// cell, so they fit where it does.
+func fits(line []rune, room int) int {
+	widths := cells.Widths(string(line))
+	n, used := 0, 0
+	for n < len(line) && (n == 0 || used+widths[n] <= room) {
+		used += widths[n]
+		n++
+	}
+	return n
 }
 
 // PNG draws text as a terminal would show it: light on dark, in a fixed
@@ -167,7 +185,7 @@ func PNG(text string) ([]byte, error) {
 	defer func() { _ = face.Close() }()
 	cols := minColumns
 	for _, line := range lines {
-		cols = max(cols, utf8.RuneCountInString(line))
+		cols = max(cols, cells.Width(line))
 	}
 	c := canvas{face: face, cell: cell(face)}
 	c.img = image.NewRGBA(image.Rect(0, 0, 2*pad+min(cols, Columns)*c.cell, 2*pad+len(lines)*lineHeight))
@@ -197,8 +215,10 @@ type canvas struct {
 	cell int
 }
 
-// line draws one line of text in row i. Every character sits in its own
-// cell, so columns line up whatever stands in for a character.
+// line draws one line of text in row i. Every character sits in the cells
+// a terminal gives it, so columns line up whatever stands in for a
+// character: a wide one the font has no shape for is a mark and an empty
+// cell. A rune that takes no cell is not drawn.
 func (c canvas) line(i int, text string) {
 	top := pad + i*lineHeight
 	if indent, length, dashed, ok := ruled(text); ok {
@@ -207,13 +227,16 @@ func (c canvas) line(i int, text string) {
 	}
 	d := font.Drawer{Dst: c.img, Src: image.NewUniform(foreground), Face: c.face}
 	baseline := top + c.face.Metrics().Ascent.Ceil()
-	col := 0
-	for _, r := range text {
+	col, widths := 0, cells.Widths(text)
+	for i, r := range []rune(text) {
+		if widths[i] == 0 {
+			continue
+		}
 		if g := glyph(r); g != ' ' {
 			d.Dot = fixed.P(pad+col*c.cell, baseline)
 			d.DrawString(string(g))
 		}
-		col++
+		col += widths[i]
 	}
 }
 

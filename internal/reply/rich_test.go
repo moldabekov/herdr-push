@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yatping/herdr-push/internal/cells"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
 )
@@ -464,12 +465,12 @@ func TestWithScreensOffReadShowsNoScreenOfAnyAgent(t *testing.T) {
 	}
 }
 
-// beside puts a panel at the right of a screen: a border in column col, and
+// beside puts a panel at the right of a screen: a border in cell col, and
 // what says after it on every line.
 func beside(screen string, col int, says string) string {
 	var out []string
 	for _, line := range strings.Split(screen, "\n") {
-		out = append(out, line+strings.Repeat(" ", col-len([]rune(line)))+"│ "+says)
+		out = append(out, line+strings.Repeat(" ", col-cells.Width(line))+"│ "+says)
 	}
 	return strings.Join(out, "\n")
 }
@@ -668,5 +669,34 @@ func TestReadDoesNotRetireTheMessageOfANewerPrompt(t *testing.T) {
 	}
 	if got := g.r.armed("core/t7"); got != newer {
 		t.Errorf("message %d answers now, want the newer prompt's %d", got, newer)
+	}
+}
+
+const askWide = "Bash command\n  echo 完了しました ✅ 漢字漢字漢字\n\nDo you want to proceed?\n❯ 1. はい、実行します 👍\n  2. いいえ\n\nEsc to cancel"
+
+// Wide characters in what is asked move the panel's border in the text of
+// their lines. The prompt is still read without the panel.
+func TestAPromptOfWideTextBesideAPanelIsAnswered(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working")
+	note := g.asks(beside(askWide, 40, "a diff, part one"))
+	if got := g.bot.buttons(); got != "key:1 key:2 key:esc read" {
+		t.Fatalf("buttons = %q", got)
+	}
+	g.backend.show(beside(askWide, 40, "a diff, part two"))
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Fatalf("keys = %q, want the answer to reach the prompt: only the panel changed\n%s", keys, g.log())
+	}
+}
+
+func TestAPromptOfWideTextBesideAPanelThatChangedItselfIsNotAnswered(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working")
+	note := g.asks(beside(askWide, 40, "a diff"))
+	g.backend.show(beside(strings.Replace(askWide, "echo", "rm -rf", 1), 40, "a diff"))
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "" {
+		t.Fatalf("keys = %q, want nothing pressed: the command is another now", keys)
 	}
 }

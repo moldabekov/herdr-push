@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yatping/herdr-push/internal/cells"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
 )
@@ -1023,12 +1024,12 @@ func TestAWaitEndsWhenItsTimeIsOverOrTheWatcherEnds(t *testing.T) {
 	}
 }
 
-// beside puts a panel at the right of a screen: a border in column col, and
+// beside puts a panel at the right of a screen: a border in cell col, and
 // what says after it on every line.
 func beside(screen string, col int, says string) string {
 	var out []string
 	for _, line := range strings.Split(screen, "\n") {
-		out = append(out, line+strings.Repeat(" ", col-len([]rune(line)))+"│ "+says)
+		out = append(out, line+strings.Repeat(" ", col-cells.Width(line))+"│ "+says)
 	}
 	return strings.Join(out, "\n")
 }

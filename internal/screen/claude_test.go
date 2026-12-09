@@ -1,9 +1,12 @@
 package screen
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/yatping/herdr-push/internal/cells"
 )
 
 const claude = "claude-code"
@@ -420,5 +423,85 @@ func TestTheMainPartOfAScreenIsWithoutClaudeCodesPanel(t *testing.T) {
 	}
 	if plain := fixture(t, "bash"); Main(claude, plain) != plain {
 		t.Error("a screen without a panel was changed")
+	}
+}
+
+// padTo fills a line with spaces up to a cell of the terminal.
+func padTo(line string, cell int) string {
+	return line + strings.Repeat(" ", cell-cells.Width(line))
+}
+
+// A terminal puts a panel's border in one cell on every line. In the text
+// of a line it stands further left after wide characters, and further right
+// after characters made of several runes. The fixture rows are what a real
+// terminal returned.
+func TestAPanelIsCutAtItsCellWhateverStandsLeftOfIt(t *testing.T) {
+	data, err := os.ReadFile("../cells/testdata/hc-0.1.23.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	var want []string
+	for _, row := range rows {
+		body, _, _ := strings.Cut(row, "│")
+		want = append(want, strings.TrimRight(body, " "))
+	}
+	left, width, ok := pane(rows)
+	if !ok || width != 40 {
+		t.Fatalf("pane found %v at width %d, want a panel at cell 40", ok, width)
+	}
+	for i := range want {
+		if left[i] != want[i] {
+			t.Errorf("row %d: left of the panel is %q, want %q", i, left[i], want[i])
+		}
+	}
+}
+
+// A border the agent drew behind wide text does not stand in the panel's
+// cell, though it stands at the same place in the text of its line.
+func TestABorderInAnotherCellIsNotThePanels(t *testing.T) {
+	var lines []string
+	for i := 0; i < 6; i++ {
+		lines = append(lines, padTo("some text", 30)+"│ a panel")
+	}
+	// 30 runes before this border, as above, but 38 cells.
+	lines = append(lines, strings.Repeat("漢", 8)+strings.Repeat("x", 22)+"│ not the panel")
+	left, _, ok := pane(lines[:6])
+	if !ok || left[0] != "some text" {
+		t.Fatalf("the six lines with a panel were not cut: %v %q", ok, left[0])
+	}
+	if _, _, ok := pane(lines); ok {
+		t.Error("a line whose border stands in another cell was taken for the end of the panel")
+	}
+}
+
+// Claude Code breaks a line by what fits the screen, and a wide character
+// fills two cells of it.
+func TestWideTextIsUnwrappedByItsCells(t *testing.T) {
+	rule := strings.Repeat("─", 40)
+	text := "❯ go\n\n" +
+		"⏺ " + strings.Repeat("漢字", 9) + "\n" + // 38 of 40 cells: the next word did not fit
+		"  日本語のテキスト です\n\n" +
+		"✻ Baked for 2s\n\n" + rule + "\n❯ \n" + rule + "\n  status"
+	v := Read(claude, text, false)
+	wantBlocks(t, v.Said, para(strings.Repeat("漢字", 9)+" 日本語のテキスト です"))
+}
+
+// When every line left of a panel holds wide text, the border stands at
+// another place in the text of each, and near the left edge in some. It is
+// one cell all the same.
+func TestAPanelBesideLinesThatAllHoldWideTextIsFound(t *testing.T) {
+	var lines, want []string
+	for n := 3; n <= 14; n += 2 {
+		text := strings.Repeat("漢", n)
+		want = append(want, text)
+		lines = append(lines, padTo(text, 30)+"│ a panel")
+	}
+	left, width, ok := pane(lines)
+	if !ok || width != 30 {
+		t.Fatalf("pane found %v at width %d, want a panel at cell 30", ok, width)
+	}
+	if !reflect.DeepEqual(left, want) {
+		t.Errorf("left of the panel = %q, want %q", left, want)
 	}
 }
