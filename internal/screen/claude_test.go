@@ -507,3 +507,30 @@ func TestAPanelBesideLinesThatAllHoldWideTextIsFound(t *testing.T) {
 		t.Errorf("left of the panel = %q, want %q", left, want)
 	}
 }
+
+// What an answer is compared with is the screen without its panel. A
+// screen that has none must come through untouched: were a border of the
+// agent's own text taken for a panel, a prompt that differs only right of
+// it would pass for the one a message showed.
+func TestAScreenWithoutAPanelIsNeverCut(t *testing.T) {
+	for _, name := range []string{"bash", "done", "edit", "question", "trust", "narrow", "fold-done"} {
+		raw := fixture(t, name)
+		if got := Main(claude, raw); got != raw {
+			t.Errorf("%s: a screen without a panel was changed", name)
+		}
+		// And every end of it a prompt can be read from.
+		lines := strings.Split(raw, "\n")
+		for n := 5; n <= len(lines); n += 5 {
+			tail := strings.Join(lines[len(lines)-n:], "\n")
+			if got := Main(claude, tail); got != tail {
+				t.Errorf("%s: its last %d lines were changed", name, n)
+			}
+		}
+	}
+	// The two with a panel are cut, so the loop above proves something.
+	for _, name := range []string{"panel-bash", "panel-done"} {
+		if raw := fixture(t, name); Main(claude, raw) == raw {
+			t.Errorf("%s: the panel was not cut", name)
+		}
+	}
+}
