@@ -294,7 +294,7 @@ Remote machines that herdr-core manages show up like local ones, with addresses 
 
 This is early. The herdr app path was tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The rules in "What a reply can and cannot do" came after that. They are covered by tests that run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal, and have not yet been run against a live bot. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
 
-The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns. Other agents get the picture only.
+The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns, with and without a side panel. Answering from a rich message, and the change of its heading after that, are covered by tests against a fake Telegram API and were not yet seen end to end with a live bot. Other agents get the picture only.
 
 Not supported yet:
 
