@@ -47,8 +47,17 @@ type Telegram struct {
 
 	mu      sync.Mutex
 	targets map[int64]string // message id -> agent key
+	kept    map[int64]rich   // message id -> what its heading is changed with
 	order   []int64
 	live    map[string]view // agent key -> the message that may answer it
+	bg      sync.WaitGroup  // changes of messages that nobody waits for
+}
+
+// rich is a message in the rich layout, kept so that its heading can say
+// later what became of it.
+type rich struct {
+	sent  notify.Sent
+	about string // the agent, as the heading named it
 }
 
 // view is a message that showed what an agent asks.
@@ -80,17 +89,91 @@ var errEarlier = errors.New("that message does not show what it asks now")
 
 // Remember maps a message to the agent it is about.
 func (t *Telegram) Remember(messageID int64, key string) {
+	t.remember(messageID, key, rich{})
+}
+
+// remember is Remember for a message the bot sent. One in the rich layout
+// is kept for as long as it is remembered.
+func (t *Telegram) remember(messageID int64, key string, r rich) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.targets == nil {
 		t.targets = map[int64]string{}
 	}
+	if t.kept == nil {
+		t.kept = map[int64]rich{}
+	}
 	t.targets[messageID] = key
+	if r.sent.Body != "" {
+		t.kept[messageID] = r
+	}
 	t.order = append(t.order, messageID)
 	for len(t.order) > keepTargets {
 		delete(t.targets, t.order[0])
+		delete(t.kept, t.order[0])
 		t.order = t.order[1:]
 	}
+}
+
+// What a message's heading says once it can answer nothing more.
+const (
+	markAnswered = "✓"
+	markGone     = "◽"
+	answeredHere = "answered from here"
+	goneNow      = "no longer asked"
+)
+
+// chose says which choice was pressed, for a heading.
+func chose(key, name string) string {
+	if key == "esc" {
+		return "you pressed Esc"
+	}
+	return "you chose " + name
+}
+
+// settle changes the heading of a message to say what became of it, and
+// reports whether it did. Only a message in the rich layout has a heading,
+// and it is changed once. It never touches which message may answer.
+func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what string) bool {
+	t.mu.Lock()
+	r, ok := t.kept[messageID]
+	delete(t.kept, messageID)
+	t.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	heading := notify.Heading(mark + " " + r.about + ": " + what)
+	if err := t.Bot.EditRich(ctx, messageID, heading, r.sent); err != nil {
+		t.logf("telegram replies: %v", err)
+		return false
+	}
+	return true
+}
+
+// Changed hears that an agent has another status than before, with the
+// revision that names it. The message that could answer what the agent
+// asked until then no longer can: it loses its buttons and says so.
+//
+// It removes only: nothing here can make a message answerable. It returns
+// at once; the message is changed in the background.
+func (t *Telegram) Changed(a herdr.Agent, rev uint64) {
+	key := a.Key()
+	t.mu.Lock()
+	v, ok := t.live[key]
+	if ok = ok && v.rev < rev; ok {
+		delete(t.live, key)
+	}
+	t.mu.Unlock()
+	if !ok {
+		return
+	}
+	t.bg.Go(func() {
+		ctx := context.Background() // the calls below end by their own timeouts
+		t.dropButtons(ctx, v.message)
+		t.settle(ctx, v.message, markGone, goneNow)
+	})
 }
 
 func (t *Telegram) target(messageID int64) (string, bool) {
@@ -113,9 +196,15 @@ func (t *Telegram) Delivered(d watch.Delivery) {
 		return
 	}
 	key := d.Agent.Key()
-	t.Remember(id, key)
-	if d.Message.Event == "blocked" {
-		t.arm(key, view{message: id, rev: d.Rev, prompt: notify.ReadPrompt(d.Message.Screen)})
+	t.remember(id, key, rich{sent: d.Sent, about: label(d.Agent)})
+	if d.Message.Event != "blocked" {
+		return
+	}
+	t.arm(key, view{message: id, rev: d.Rev, prompt: notify.ReadPrompt(d.Message.Screen)})
+	// Sending takes time, and the agent may have gone on meanwhile. Nothing
+	// will tell of that change again.
+	if a, now, ok := t.Watcher.Agent(key); ok && now > d.Rev {
+		t.Changed(a, now)
 	}
 }
 
@@ -429,54 +518,124 @@ func (t *Telegram) read(ctx context.Context, s seen) (string, error) {
 	return s.backend.Read(ctx, s.agent.Address, notify.PromptLines(t.ScreenLines))
 }
 
+// whole returns the agent's screen for a message about it: all of it when
+// the bot lays its messages out for reading, else as read does.
+func (t *Telegram) whole(ctx context.Context, s seen) (string, error) {
+	lines := notify.PromptLines(t.ScreenLines)
+	if t.Bot.Full() {
+		lines = max(lines, notify.FullLines)
+	}
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	return s.backend.Read(ctx, s.agent.Address, lines)
+}
+
+// about returns a message about an agent that asks nothing of the person.
+func about(a herdr.Agent, screen string) notify.Message {
+	return notify.Message{
+		Event: "look", Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
+		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Screen: screen,
+	}
+}
+
+const changedMeanwhile = "It changed while this was read. Reply /read again to answer it."
+
 // show sends an agent's screen as it is now. While the agent waits for an
 // answer, the message becomes the one that may answer: it shows the prompt
 // with its choices as buttons and takes over from any earlier message.
 //
 // The revision is taken before the screen is read and checked after: a
 // screen read while the agent moved on must not be tied to what it asks now.
+// What the message's choices are read from is what a notification's are:
+// the end of the screen, as tall as stillAsks reads it.
 func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
-	screen := ""
-	if t.ScreenLines > 0 {
-		var err error
-		if screen, err = t.read(ctx, s); err != nil {
-			t.say(ctx, replyTo, "Couldn't read it: "+html.EscapeString(err.Error()))
-			return
-		}
+	if t.ScreenLines <= 0 {
+		t.showUnseen(ctx, replyTo, s)
+		return
 	}
+	full, err := t.whole(ctx, s)
+	if err != nil {
+		t.say(ctx, replyTo, "Couldn't read it: "+html.EscapeString(err.Error()))
+		return
+	}
+	screen := herdr.Tail(full, notify.PromptLines(t.ScreenLines))
+	a := s.agent
+	now, ok := t.find(a.Key())
+	arms := s.waits() && t.Bot.Answers(a.Address)
+	switch {
+	case !s.waits() && screen == "":
+		t.say(ctx, replyTo, look(screen, t.ScreenLines))
+		return
+	case arms && (!ok || now.rev != s.rev):
+		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+changedMeanwhile)
+		return
+	}
+	m := about(a, screen)
+	if s.waits() {
+		m.Event = "blocked"
+	}
+	if t.Bot.Full() {
+		m.Full = full
+	}
+	id, sent, ok := t.post(ctx, replyTo, m)
+	if !ok {
+		return
+	}
+	t.remember(id, a.Key(), rich{sent: sent, about: label(a)})
+	if arms {
+		t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt(screen)})
+	}
+}
+
+// post sends a message about an agent and returns its id.
+func (t *Telegram) post(ctx context.Context, replyTo int64, m notify.Message) (int64, notify.Sent, bool) {
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	sent, err := t.Bot.Post(ctx, m, replyTo)
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		return 0, sent, false
+	}
+	id, err := strconv.ParseInt(sent.ID, 10, 64)
+	if err != nil {
+		t.logf("telegram replies: message id %q is not a number, so that message cannot be answered", sent.ID)
+		return 0, sent, false
+	}
+	return id, sent, true
+}
+
+// showUnseen is show with screens off (screen_lines = 0). It reads nothing
+// and says so. A prompt still gets a message that can answer: without one,
+// it could not be reached again after a reconnect.
+func (t *Telegram) showUnseen(ctx context.Context, replyTo int64, s seen) {
 	a := s.agent
 	now, ok := t.find(a.Key())
 	switch {
 	case !s.waits():
-		t.say(ctx, replyTo, look(screen, t.ScreenLines))
+		t.say(ctx, replyTo, screensOff)
 		return
 	case !t.Bot.Answers(a.Address):
-		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+html.EscapeString(notify.RepliesOff(a.Address)))
+		t.say(ctx, replyTo, screensOff+"\n"+html.EscapeString(notify.RepliesOff(a.Address)))
 		return
 	case !ok || now.rev != s.rev:
-		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\nIt changed while this was read. Reply /read again to answer it.")
+		t.say(ctx, replyTo, screensOff+"\n"+changedMeanwhile)
 		return
 	}
-	m := notify.Message{
-		Event: "blocked", Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
-		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Screen: screen,
-	}
-	text := t.Bot.Text(m, true)
-	if t.ScreenLines <= 0 {
-		text += "\n" + screensOff
-	}
+	m := about(a, "")
+	m.Event = "blocked"
 	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
-	id, err := t.Bot.SendWithButtons(sctx, text, replyTo, notify.Buttons(m))
+	id, err := t.Bot.SendWithButtons(sctx, t.Bot.Text(m, true)+"\n"+screensOff, replyTo, notify.Buttons(m))
 	if err != nil {
 		t.logf("telegram replies: %v", err)
 		return
 	}
 	t.Remember(id, a.Key())
-	t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt(screen)})
+	t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt("")})
 }
 
-// look renders a screen that answers nothing: a plain look at the agent.
+// look renders a screen without a message of its own: an empty one, or one
+// that changed while it was read.
 func look(screen string, lines int) string {
 	switch {
 	case lines <= 0:
@@ -565,7 +724,11 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.answerTap(ctx, c, "Nothing was pressed: "+err.Error())
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
-		t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
+		// The message that asked says what was chosen. One that cannot,
+		// a plain one, is answered by a message as before.
+		if !t.settle(ctx, note, markAnswered, chose(k, name)) {
+			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
+		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
 	}
 }
@@ -659,6 +822,9 @@ func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
 		t.say(ctx, r.id, "Couldn't press them: "+html.EscapeString(err.Error()))
 		return
 	}
+	if r.s.waits() {
+		t.settle(ctx, r.note, markAnswered, answeredHere)
+	}
 	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(label(r.s.agent)))
 	t.logf("telegram: keys %s -> %s", strings.Join(keys, " "), r.s.agent.Key())
 }
@@ -675,7 +841,9 @@ func (t *Telegram) typed(ctx context.Context, r answer, text string) {
 			return
 		}
 	}
-	t.send(ctx, r, text, r.s.waits())
+	if t.send(ctx, r, text, r.s.waits()) && r.s.waits() {
+		t.settle(ctx, r.note, markAnswered, answeredHere)
+	}
 }
 
 // plain handles a reply that is no command. An agent that does not wait
@@ -703,21 +871,24 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 	if t.refused(ctx, r, err, "Nothing was pressed") {
 		return
 	}
+	t.settle(ctx, r.note, markAnswered, chose(text, name))
 	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(r.s.agent)))
 	t.logf("telegram: choice %s -> %s", text, r.s.agent.Key())
 }
 
-// send types text into the agent and presses Enter. force types even into a
-// program that waits for an answer; without it hc refuses that.
-func (t *Telegram) send(ctx context.Context, r answer, text string, force bool) {
+// send types text into the agent and presses Enter, and reports whether hc
+// took it. force types even into a program that waits for an answer; without
+// it hc refuses that.
+func (t *Telegram) send(ctx context.Context, r answer, text string, force bool) bool {
 	actx, cancel := context.WithTimeout(ctx, actTimeout)
 	defer cancel()
 	if err := r.s.backend.Send(actx, r.s.agent.Address, text, force); err != nil {
 		t.say(ctx, r.id, "Couldn't send it: "+html.EscapeString(err.Error()))
-		return
+		return false
 	}
 	t.say(ctx, r.id, "📨 Sent to "+html.EscapeString(label(r.s.agent)))
 	t.logf("telegram: sent %d characters -> %s", len(text), r.s.agent.Key())
+	return true
 }
 
 func label(a herdr.Agent) string {

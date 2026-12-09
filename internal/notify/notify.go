@@ -94,8 +94,9 @@ func (m Message) Detail() string {
 // Sent identifies a delivered message, for services that can receive replies.
 type Sent struct {
 	ID string // e.g. the Telegram message id
-	// Body is a rich Telegram message without its heading, kept to edit the
-	// message later. It is empty for a plain one.
+	// Body is a rich Telegram message without its heading and without the
+	// line that says how to answer, kept to edit the message later. It is
+	// empty for a plain one.
 	Body string
 	// Photo is the file id of the message's picture, when it has one.
 	Photo string

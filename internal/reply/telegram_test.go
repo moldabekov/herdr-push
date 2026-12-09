@@ -24,7 +24,9 @@ type fakeBackend struct {
 	screen  string
 	readErr error
 	reads   int
+	asked   []int  // the number of lines each Read asked for
 	onRead  func() // runs once, while the screen is being read
+	onKeys  func() // runs once, after keys were pressed
 	sends   []string
 	keys    []string
 }
@@ -39,10 +41,11 @@ func (f *fakeBackend) show(screen string) {
 	f.screen = screen
 }
 
-func (f *fakeBackend) Read(context.Context, string, int) (string, error) {
+func (f *fakeBackend) Read(_ context.Context, _ string, lines int) (string, error) {
 	f.mu.Lock()
 	f.reads++
-	screen, err, during := f.screen, f.readErr, f.onRead
+	f.asked = append(f.asked, lines)
+	screen, err, during := herdr.Tail(f.screen, lines), f.readErr, f.onRead
 	f.onRead = nil
 	f.mu.Unlock()
 	if during != nil {
@@ -64,8 +67,13 @@ func (f *fakeBackend) Send(_ context.Context, addr, text string, blocked bool) e
 
 func (f *fakeBackend) Keys(_ context.Context, addr string, keys []string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.keys = append(f.keys, addr+": "+strings.Join(keys, " "))
+	after := f.onKeys
+	f.onKeys = nil
+	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
 	return nil
 }
 
@@ -92,6 +100,10 @@ type fakeBot struct {
 	// busy makes the next message be refused for sending too much, with
 	// this many seconds to wait. refused counts those refusals.
 	busy, refused int
+	// noRich refuses every rich message, as a Bot API that cannot show one.
+	// failEdit refuses every change of a message's text.
+	noRich, failEdit bool
+	onEdit           func() // runs when a message's text is changed
 }
 
 type call struct {
@@ -100,9 +112,7 @@ type call struct {
 }
 
 func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	var params map[string]any
-	_ = json.Unmarshal(body, &params)
+	params := asked(r)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls = append(b.calls, call{r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], params})
@@ -148,9 +158,117 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b.said = append(b.said, params)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 500 + len(b.said)}})
+	case strings.HasSuffix(r.URL.Path, "/sendRichMessage"):
+		if b.noRich {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: RICH_MESSAGE_INVALID"}`)
+			return
+		}
+		b.said = append(b.said, params)
+		id := 500 + len(b.said)
+		result := map[string]any{"message_id": id}
+		if params[filesSent] != nil { // as Telegram does: the picture comes back with a file id
+			photo := []any{map[string]any{"file_id": fmt.Sprintf("pic-%d", id), "width": 800, "height": 400}}
+			result["rich_message"] = map[string]any{"blocks": []any{map[string]any{"type": "details", "blocks": []any{map[string]any{"type": "photo", "photo": photo}}}}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+	case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+		if b.onEdit != nil {
+			b.onEdit()
+		}
+		if b.failEdit {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: message can't be edited"}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	default:
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	}
+}
+
+// filesSent is where asked notes how many files came with a call.
+const filesSent = "#files"
+
+// asked reads the parameters of a Bot API call, sent as JSON or, with a
+// file, as a form.
+func asked(r *http.Request) map[string]any {
+	params := map[string]any{}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &params)
+		return params
+	}
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		return params
+	}
+	for k, v := range r.MultipartForm.Value {
+		var decoded any
+		if json.Unmarshal([]byte(v[0]), &decoded) != nil {
+			decoded = v[0]
+		}
+		params[k] = decoded
+	}
+	if n := len(r.MultipartForm.File); n > 0 {
+		params[filesSent] = float64(n)
+	}
+	return params
+}
+
+// shown is the text of a message as it was sent: the HTML of a plain one or
+// of a rich one.
+func shown(params map[string]any) string {
+	if text, ok := params["text"].(string); ok {
+		return text
+	}
+	rich, _ := params["rich_message"].(map[string]any)
+	text, _ := rich["html"].(string)
+	return text
+}
+
+// edit is one change of a message's text.
+type edit struct {
+	id    int64
+	html  string
+	media bool // it names its picture again
+}
+
+func (b *fakeBot) edits() []edit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []edit
+	for _, c := range b.calls {
+		if c.method != "editMessageText" {
+			continue
+		}
+		rich, _ := c.params["rich_message"].(map[string]any)
+		id, _ := c.params["message_id"].(float64)
+		out = append(out, edit{int64(id), shown(c.params), rich["media"] != nil})
+	}
+	return out
+}
+
+// dropped lists the messages whose buttons were taken away.
+func (b *fakeBot) dropped() []int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []int64
+	for _, c := range b.calls {
+		if id, ok := c.params["message_id"].(float64); ok && c.method == "editMessageReplyMarkup" {
+			out = append(out, int64(id))
+		}
+	}
+	return out
+}
+
+// last returns the parameters of the message sent last.
+func (b *fakeBot) last() map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.said) == 0 {
+		return nil
+	}
+	return b.said[len(b.said)-1]
 }
 
 // msg is a message in a private chat: there the sender's id is the chat's id.
@@ -229,7 +347,13 @@ type rig struct {
 	logged  []string // read it through log: Run writes it from its own goroutine
 }
 
-func newRig(t *testing.T) *rig {
+// newRig is a rig whose bot sends the plain layout.
+func newRig(t *testing.T) *rig { return newRigWith(t, true) }
+
+// newRichRig is a rig whose bot lays its messages out for reading.
+func newRichRig(t *testing.T) *rig { return newRigWith(t, false) }
+
+func newRigWith(t *testing.T, plain bool) *rig {
 	t.Helper()
 	g := &rig{t: t, bot: &fakeBot{}, backend: &fakeBackend{}}
 	s := httptest.NewServer(g.bot)
@@ -239,7 +363,7 @@ func newRig(t *testing.T) *rig {
 		defer g.logMu.Unlock()
 		g.logged = append(g.logged, fmt.Sprintf(format, args...))
 	}
-	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
+	bot := &notify.Telegram{Token: "x", ChatID: "123", API: s.URL, Plain: plain, ReplyHint: true, ReplyMachines: []string{"local"}, Logf: logf}
 	g.w = &watch.Watcher{
 		ScreenLines: 8,
 		Targets:     []watch.Target{{Notifier: bot, Wants: func(string) bool { return true }}},
@@ -253,6 +377,8 @@ func newRig(t *testing.T) *rig {
 		Logf:        logf,
 	}
 	g.w.OnSent = g.r.Delivered
+	g.w.OnChange = g.r.Changed
+	t.Cleanup(g.r.bg.Wait)
 	return g
 }
 
@@ -268,13 +394,18 @@ func t7(state string) herdr.Agent {
 	return herdr.Agent{Source: "core", Address: "t7", App: "claude-code", Where: "api / 1", State: state, Title: "Fix tests"}
 }
 
-// sees reports an agent to the watcher and, as the watcher does, sends the
-// notification its state calls for. It returns the id of the message the bot
+// sees reports an agent to the watcher and, as the watcher does, tells the
+// reply side of a change and sends the notification its state calls for. It returns the id of the message the bot
 // sent last.
 func (g *rig) sees(a herdr.Agent) int64 {
 	g.t.Helper()
-	if ev := g.w.Observe(a, false); ev != "" {
-		_, rev, _ := g.w.Agent(a.Key())
+	_, before, _ := g.w.Agent(a.Key())
+	ev := g.w.Observe(a, false)
+	_, rev, _ := g.w.Agent(a.Key())
+	if rev != before { // as the stream does: a change is told before its notification goes out
+		g.w.OnChange(a, rev)
+	}
+	if ev != "" {
 		g.w.Notify(context.Background(), g.backend, a, ev, rev)
 	}
 	return g.bot.lastID()
@@ -569,7 +700,8 @@ func TestReadOfAnAgentThatDoesNotWaitIsOnlyALook(t *testing.T) {
 	g.becomes("working")
 	g.backend.show("Compiling <main>...")
 	g.do(msg(1, 123, "/read", note))
-	if text := g.bot.lastText(); text != "<pre>Compiling &lt;main&gt;...</pre>" || g.bot.buttons() != "" {
+	want := "<b>👀 api / 1 (t7) · claude-code</b>\nFix tests\n<pre>Compiling &lt;main&gt;...</pre>"
+	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != "" {
 		t.Errorf("Read sent %q with buttons %q", text, g.bot.buttons())
 	}
 }
@@ -742,7 +874,7 @@ func (b *fakeBot) texts() []string {
 	defer b.mu.Unlock()
 	var out []string
 	for _, p := range b.said {
-		out = append(out, p["text"].(string))
+		out = append(out, shown(p))
 	}
 	return out
 }

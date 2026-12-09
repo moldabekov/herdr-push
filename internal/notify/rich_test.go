@@ -572,3 +572,20 @@ func TestEditingARichMessageNamesItsPictureAgain(t *testing.T) {
 		t.Error("a plain message has no rich body to edit")
 	}
 }
+
+// What is kept of a message is what an edit shows later, when the prompt
+// was answered or is gone. How to answer it has no place there.
+func TestTheKeptBodyLeavesOutHowToAnswer(t *testing.T) {
+	bot, api := richly(t)
+	sent, err := bot.Post(context.Background(), about(t, "blocked", "bash"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rich, _ := api.last("sendRichMessage").params["rich_message"].(map[string]any)
+	if html, _ := rich["html"].(string); !strings.Contains(html, "<footer>Tap a choice") {
+		t.Fatalf("the message itself must say how to answer: %s", html)
+	}
+	if strings.Contains(sent.Body, "<footer>") || !strings.HasSuffix(sent.Body, "<p><b>Do you want to proceed?</b></p>") {
+		t.Errorf("kept: %s", sent.Body)
+	}
+}

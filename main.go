@@ -187,6 +187,7 @@ func run(path string) error {
 				Logf:         log.Printf,
 			}
 			w.OnSent = replies.Delivered
+			w.OnChange = replies.Changed
 		}
 	}
 	if replies != nil {
