@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -229,5 +230,43 @@ func TestSocketPathFollowsTheHerdrCLI(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", "/x.sock")
 	if got := (&TUI{}).SocketPath(); got != "/x.sock" {
 		t.Errorf("override = %s", got)
+	}
+}
+
+// What the stream says about a pane between two snapshots: a new title is
+// kept for the next status, and a pane that closes is seen without a status
+// before the subscription is made again.
+func TestTUITakesTitlesAndClosedPanesFromTheStream(t *testing.T) {
+	st := &tuiState{
+		workspaces: map[string]string{"w1": "api"},
+		tabs:       map[string]string{"w1:1": "1"},
+		panes:      map[string]tuiAgent{"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TabID: "w1:1", AgentStatus: "working"}},
+	}
+	var got []Agent
+	obs := func(a Agent, _ bool) { got = append(got, a) }
+
+	if err := st.apply("pane_updated", []byte(`{"pane":{"pane_id":"w1:p1","title":"Fix the build"}}`), obs); err != nil {
+		t.Fatalf("a new title: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("a new title alone was reported: %+v", got)
+	}
+	if err := st.apply("pane_agent_status_changed", []byte(`{"pane_id":"w1:p1","workspace_id":"w1","agent_status":"blocked"}`), obs); err != nil {
+		t.Fatalf("a new status: %v", err)
+	}
+	if len(got) != 1 || got[0].State != "blocked" || got[0].Where != "api / 1" {
+		t.Fatalf("after the status: %+v, want it blocked in api / 1 (the tab it had)", got)
+	}
+	if err := st.apply("pane_agent_status_changed", []byte(`not json`), obs); err != nil || len(got) != 1 {
+		t.Errorf("an event that cannot be read: %v, %d reports", err, len(got))
+	}
+	if err := st.apply("pane_closed", []byte(`{"pane_id":"w1:p1"}`), obs); !errors.Is(err, errPanesChanged) {
+		t.Errorf("a closed pane: %v, want the subscription to be made again", err)
+	}
+	if len(got) != 2 || got[1].State != "" {
+		t.Errorf("the closed pane was last seen as %+v, want it without a status", got[len(got)-1])
+	}
+	if err := st.apply("pane_created", []byte(`{"pane_id":"w1:p2"}`), obs); !errors.Is(err, errPanesChanged) {
+		t.Errorf("a new pane: %v, want the subscription to be made again", err)
 	}
 }

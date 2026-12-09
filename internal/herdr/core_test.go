@@ -192,3 +192,113 @@ func TestCoreReadsAScreenWithoutTheNoteOfHC(t *testing.T) {
 		t.Errorf("Read = %q, want %q", got, want)
 	}
 }
+
+// script writes a stand-in for hc that runs body, and returns its path.
+func script(t *testing.T, body string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// When hc refuses, what it said is the error a person gets to read.
+func TestCoreSaysWhatHCSaidWhenItFails(t *testing.T) {
+	c := &Core{HC: script(t, `echo 'no terminal "t9"' >&2; exit 1`)}
+	ctx := context.Background()
+	if _, err := c.Read(ctx, "t9", 5); err == nil || err.Error() != `hc read: no terminal "t9"` {
+		t.Errorf("Read: %v", err)
+	}
+	for what, err := range map[string]error{
+		"hc keys": c.Keys(ctx, "t9", []string{"esc"}),
+		"hc send": c.Send(ctx, "t9", "hello", false),
+	} {
+		if err == nil || !strings.HasPrefix(err.Error(), what+": ") || !strings.HasSuffix(err.Error(), `no terminal "t9"`) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+func TestCoreSaysSoWhenHCCannotBeRun(t *testing.T) {
+	c := &Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}
+	if err := c.Keys(context.Background(), "t1", []string{"esc"}); err == nil || !strings.HasPrefix(err.Error(), "hc keys: ") {
+		t.Errorf("Keys: %v", err)
+	}
+	if _, err := c.Read(context.Background(), "t1", 5); err == nil || !strings.HasPrefix(err.Error(), "hc read: ") {
+		t.Errorf("Read: %v", err)
+	}
+}
+
+func TestCoreIsAvailableOnlyWhenItsServerAnswers(t *testing.T) {
+	ctx := context.Background()
+	if (&Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}).Available(ctx) {
+		t.Error("available without an hc")
+	}
+	if (&Core{HC: script(t, "exit 1")}).Available(ctx) {
+		t.Error("available although hc says its server is not running")
+	}
+	bin, calls := fakeHC(t)
+	if !(&Core{HC: bin}).Available(ctx) {
+		t.Error("not available although hc answers")
+	}
+	if got := calls(); len(got) != 1 || !reflect.DeepEqual(got[0], []string{"server", "status"}) {
+		t.Errorf("hc was asked %v, want server status", got)
+	}
+}
+
+func TestCoreWatchFollowsWhatHCPrints(t *testing.T) {
+	bin := script(t, `printf '%s\n' "$@" > "$0.args"; cat "$0.stream"`)
+	if err := os.WriteFile(bin+".stream", []byte(coreStream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []seen
+	err := (&Core{HC: bin}).Watch(context.Background(), func(a Agent, initial bool) { got = append(got, seen{a, initial}) })
+	if err == nil || !strings.Contains(err.Error(), "stream ended") {
+		t.Errorf("Watch ended with %v, want it to say the stream ended", err)
+	}
+	if len(got) < 3 || !got[0].initial || got[0].a.Address != "t1" || got[2].a.State != "blocked" {
+		t.Errorf("saw %+v", got)
+	}
+	if args, _ := os.ReadFile(bin + ".args"); string(args) != "events\n--json\n" {
+		t.Errorf("hc was started with %q", args)
+	}
+}
+
+func TestCoreWatchEndsWithItsContext(t *testing.T) {
+	bin := script(t, `cat "$0.stream"; exec sleep 30`)
+	snapshot, _, _ := strings.Cut(coreStream, "\n")
+	if err := os.WriteFile(bin+".stream", []byte(snapshot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := (&Core{HC: bin}).Watch(ctx, func(Agent, bool) { cancel() })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Watch ended with %v, want the context's error", err)
+	}
+}
+
+func TestCoreWatchSaysSoWhenHCCannotBeStarted(t *testing.T) {
+	err := (&Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}).Watch(context.Background(), func(Agent, bool) {})
+	if err == nil {
+		t.Error("Watch of an hc that is not there returned no error")
+	}
+}
+
+func TestAnAgentIsNamedByItsAppAndKeyedByItsSource(t *testing.T) {
+	a := Agent{Source: "core", Address: "vps/t7"}
+	if a.Key() != "core/vps/t7" || a.Name() != "agent" {
+		t.Errorf("key %q, name %q", a.Key(), a.Name())
+	}
+	a.App = "claude-code"
+	if a.Name() != "claude-code" {
+		t.Errorf("name %q", a.Name())
+	}
+	if (&Core{}).Name() != "core" || (&TUI{}).Name() != "tui" {
+		t.Error("a backend's name is its source")
+	}
+}
