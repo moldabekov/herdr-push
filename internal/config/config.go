@@ -131,6 +131,37 @@ func checkOn(on []string) error {
 }
 
 func (c *Config) check() error {
+	if err := c.defaults(); err != nil {
+		return err
+	}
+	if len(c.Notify) == 0 {
+		return errors.New("no [[notify]] service configured")
+	}
+	replies := 0
+	for i := range c.Notify {
+		n := &c.Notify[i]
+		if err := n.resolve(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
+		if required[n.Type] == nil {
+			return fmt.Errorf("notify %d: unknown type %q (use telegram, discord, slack, ntfy, bark, webhook)", i+1, n.Type)
+		}
+		if err := n.complete(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
+		if n.Reply {
+			replies++
+		}
+	}
+	if replies > 1 {
+		return errors.New("reply = true can be set on one telegram service only")
+	}
+	return nil
+}
+
+// defaults fills in what the file leaves out, and checks the settings that
+// are for every service.
+func (c *Config) defaults() error {
 	if c.On == nil {
 		c.On = []string{"blocked", "done", "error"}
 	}
@@ -159,56 +190,47 @@ func (c *Config) check() error {
 	if *c.MinWorking < 0 || *c.Cooldown < 0 || *c.ScreenLines < 0 {
 		return errors.New("min_working, cooldown and screen_lines cannot be negative")
 	}
-	if len(c.Notify) == 0 {
-		return errors.New("no [[notify]] service configured")
-	}
-	replies := 0
-	for i := range c.Notify {
-		n := &c.Notify[i]
-		for _, f := range []*string{&n.Token, &n.ChatID, &n.URL, &n.Secret, &n.Server, &n.Topic, &n.DeviceKey} {
-			v, err := expand(*f)
-			if err != nil {
-				return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-			}
-			*f = v
-		}
-		for k, v := range n.Headers {
-			ev, err := expand(v)
-			if err != nil {
-				return fmt.Errorf("notify %d (%s): header %s: %w", i+1, n.Type, k, err)
-			}
-			n.Headers[k] = ev
-		}
-		if err := checkOn(n.On); err != nil {
-			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-		}
-		need := map[string][]string{
-			"telegram": {"token", "chat_id"}, "discord": {"url"}, "slack": {"url"},
-			"webhook": {"url"}, "ntfy": {"topic"}, "bark": {"device_key"},
-		}[n.Type]
-		if need == nil {
-			return fmt.Errorf("notify %d: unknown type %q (use telegram, discord, slack, ntfy, bark, webhook)", i+1, n.Type)
-		}
-		values := map[string]string{"token": n.Token, "chat_id": n.ChatID, "url": n.URL, "topic": n.Topic, "device_key": n.DeviceKey}
-		for _, k := range need {
-			if values[k] == "" {
-				return fmt.Errorf("notify %d (%s): %s is required", i+1, n.Type, k)
-			}
-		}
-		if err := n.checkReply(); err != nil {
-			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-		}
-		if err := n.checkLayout(); err != nil {
-			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-		}
-		if n.Reply {
-			replies++
-		}
-	}
-	if replies > 1 {
-		return errors.New("reply = true can be set on one telegram service only")
-	}
 	return nil
+}
+
+// required are the settings each type of service cannot do without.
+var required = map[string][]string{
+	"telegram": {"token", "chat_id"}, "discord": {"url"}, "slack": {"url"},
+	"webhook": {"url"}, "ntfy": {"topic"}, "bark": {"device_key"},
+}
+
+// resolve fills in what a service's settings take from the environment, and
+// checks its events.
+func (n *Notify) resolve() error {
+	for _, f := range []*string{&n.Token, &n.ChatID, &n.URL, &n.Secret, &n.Server, &n.Topic, &n.DeviceKey} {
+		v, err := expand(*f)
+		if err != nil {
+			return err
+		}
+		*f = v
+	}
+	for k, v := range n.Headers {
+		ev, err := expand(v)
+		if err != nil {
+			return fmt.Errorf("header %s: %w", k, err)
+		}
+		n.Headers[k] = ev
+	}
+	return checkOn(n.On)
+}
+
+// complete checks that a service of a known type has what it needs.
+func (n *Notify) complete() error {
+	values := map[string]string{"token": n.Token, "chat_id": n.ChatID, "url": n.URL, "topic": n.Topic, "device_key": n.DeviceKey}
+	for _, k := range required[n.Type] {
+		if values[k] == "" {
+			return fmt.Errorf("%s is required", k)
+		}
+	}
+	if err := n.checkReply(); err != nil {
+		return err
+	}
+	return n.checkLayout()
 }
 
 // checkReply checks the settings that decide who may answer agents.

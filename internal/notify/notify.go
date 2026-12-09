@@ -156,24 +156,13 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
 		defer cancel()
 	}
-	host := "the service"
-	if u, err := url.Parse(target); err == nil && u.Host != "" {
-		host = u.Host
-	}
+	host := hostOf(target)
 	// Once its headers are written, a request may have arrived.
 	var left atomic.Bool
 	trace := &httptrace.ClientTrace{WroteHeaders: func() { left.Store(true) }}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, target, bytes.NewReader(body))
+	req, err := newPost(httptrace.WithClientTrace(ctx, trace), target, body, header)
 	if err != nil {
 		return nil, fmt.Errorf("bad URL for %s", host)
-	}
-	for k, vs := range header {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
-	}
-	if req.Header.Get("Content-Type") == "" {
-		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := Client.Do(req)
 	if err != nil {
@@ -201,6 +190,32 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 		return nil, fmt.Errorf("%s: %w: larger than %d bytes", host, ErrUnreadable, limit)
 	}
 	return out, nil
+}
+
+// hostOf names the host of a URL for an error message, without the rest.
+func hostOf(target string) string {
+	if u, err := url.Parse(target); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "the service"
+}
+
+// newPost builds a POST of body with header. A body without a content type
+// is JSON.
+func newPost(ctx context.Context, target string, body []byte, header http.Header) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
 }
 
 func jsonBody(v any) []byte {

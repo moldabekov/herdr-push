@@ -161,13 +161,20 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		t = &coreTerminal{Address: p.Terminal, Labels: map[string]string{}}
 		terms[p.Terminal] = t
 	}
-	switch p.Type {
+	t.update(p.Type, p.Data, obs)
+	return nil
+}
+
+// update takes a change of one terminal: its status, title or labels. Only a
+// new status is something to observe.
+func (t *coreTerminal) update(kind string, data json.RawMessage, obs Observer) {
+	switch kind {
 	case "status":
 		var d struct {
 			Status *coreStatus `json:"status"`
 		}
-		if json.Unmarshal(p.Data, &d) != nil {
-			return nil
+		if json.Unmarshal(data, &d) != nil {
+			return
 		}
 		t.Status = d.Status
 		obs(t.agent(), false)
@@ -175,18 +182,17 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		var d struct {
 			Title string `json:"title"`
 		}
-		if json.Unmarshal(p.Data, &d) == nil {
+		if json.Unmarshal(data, &d) == nil {
 			t.Title = d.Title
 		}
 	case "labels":
 		var d struct {
 			Labels map[string]string `json:"labels"`
 		}
-		if json.Unmarshal(p.Data, &d) == nil && d.Labels != nil {
+		if json.Unmarshal(data, &d) == nil && d.Labels != nil {
 			t.Labels = d.Labels
 		}
 	}
-	return nil
 }
 
 // Every hc call puts "--" before the address and what follows it. hc then
