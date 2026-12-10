@@ -103,11 +103,15 @@ func (t *Telegram) remember(messageID int64, key string, r rich) {
 	if t.kept == nil {
 		t.kept = map[int64]rich{}
 	}
+	// A message that became a finished turn comes here again. It is still
+	// one message: counted twice, it would be forgotten while it is known.
+	if _, known := t.targets[messageID]; !known {
+		t.order = append(t.order, messageID)
+	}
 	t.targets[messageID] = key
 	if r.sent.Body != "" {
 		t.kept[messageID] = r
 	}
-	t.order = append(t.order, messageID)
 	for len(t.order) > keepTargets {
 		delete(t.targets, t.order[0])
 		delete(t.kept, t.order[0])
@@ -149,6 +153,13 @@ func chose(key, name string) string {
 		return "you pressed Esc"
 	}
 	return "you chose " + name
+}
+
+// choiceLine is chose as a line of its own: what a message says of a choice
+// at its end, once its heading tells of the finished turn.
+func choiceLine(key, name string) string {
+	said := chose(key, name)
+	return markAnswered + " " + strings.ToUpper(said[:1]) + said[1:]
 }
 
 // settle changes the heading of a message to say what became of it, and
@@ -499,6 +510,11 @@ func (t *Telegram) allowed(chat int64, from, senderChat *sender) bool {
 // dispatch hands one update to its handler when its sender may act.
 // Everything else is dropped unread.
 func (t *Telegram) dispatch(ctx context.Context, u update) {
+	// Whoever wrote a message in the chat, and whatever it holds: the bot's
+	// messages before it are no longer the last ones.
+	if m := u.Message; m != nil && strconv.FormatInt(m.Chat.ID, 10) == t.Bot.ChatID {
+		t.Bot.Saw(m.MessageID)
+	}
 	if m := u.Message; m != nil && t.allowed(m.Chat.ID, m.From, m.SenderChat) {
 		t.handle(ctx, m)
 	}
@@ -781,6 +797,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.settle(ctx, note, markGone, notAnswered)
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
+		t.Bot.Chose(note, choiceLine(k, name))
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
 		if !t.settle(ctx, note, markAnswered, chose(k, name)) {

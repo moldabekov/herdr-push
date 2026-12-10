@@ -11,6 +11,8 @@ import (
 	"github.com/yatping/herdr-push/internal/cells"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/watch"
+	"strconv"
 )
 
 const (
@@ -739,4 +741,117 @@ func TestAFailedPressIsNotSaidToHavePressedNothing(t *testing.T) {
 			t.Errorf("keys = %q", keys)
 		}
 	})
+}
+
+// finished is how a message is headed that shows a finished turn.
+const finished = "<h3>✅ api / 1 (t7) · claude-code is done</h3>"
+
+// lastEdit returns what a message was last changed to.
+func lastEdit(g *rig, id int64) string {
+	out := ""
+	for _, e := range g.bot.edits() {
+		if e.id == id {
+			out = e.html
+		}
+	}
+	return out
+}
+
+// The message that asked becomes the finished turn when nothing came after
+// it. What was tapped on it stood in its heading, and goes to its end.
+func TestATapIsToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	if id := g.becomes("done"); id != note {
+		t.Fatalf("the finished turn came as message %d, want it in message %d", id, note)
+	}
+	html := lastEdit(g, note)
+	if !strings.HasPrefix(html, finished) || !strings.Contains(html, "<p>✓ You chose 1 · Yes</p>") {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+}
+
+func TestEscIsToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:esc", note))
+	g.becomes("working")
+	g.becomes("done")
+	if html := lastEdit(g, note); !strings.Contains(html, "<p>✓ You pressed Esc</p>") {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+}
+
+// A message that became a finished turn is still about its agent.
+func TestAReplyToAMessageThatBecameAFinishedTurnReachesItsAgent(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	g.becomes("done")
+	g.do(msg(600, 123, "run the tests too", note))
+	if sends, _ := g.backend.typed(); !strings.Contains(sends, "run the tests too") {
+		t.Errorf("typed %q; the bot said %q", sends, g.bot.lastText())
+	}
+}
+
+// One message may become a finished turn again and again. It is one of the
+// messages that are remembered, however often it was changed.
+func TestAMessageThatIsChangedOftenStaysKnown(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	again := watch.Delivery{
+		Notifier: g.r.Bot, Agent: t7("done"), Message: notify.Message{Event: "done"},
+		Sent: notify.Sent{ID: strconv.FormatInt(note, 10), Body: "<p>done</p>"},
+	}
+	for range keepTargets + 1 {
+		g.r.Delivered(again)
+	}
+	if _, ok := g.r.target(note); !ok {
+		t.Error("the message is no longer known, so a reply to it reaches nobody")
+	}
+}
+
+// Something came after the agent's message that the bot did not answer: a
+// picture, say. The finished turn must not be written in above it.
+func TestAfterAMessageOfThePersonAFinishedTurnComesNew(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.do(msg(600, 123, "", 0))
+	g.becomes("working")
+	if id := g.becomes("done"); id == note || strings.HasPrefix(lastEdit(g, note), finished) {
+		t.Errorf("the finished turn was written into message %d, above what came after it", note)
+	}
+}
+
+// The bot's messages are numbered across all its chats. What someone writes
+// to it elsewhere is not in this chat, and nobody here has seen it.
+func TestAMessageInAnotherChatDoesNotCount(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.do(msg(600, 999, "hello", 0))
+	g.becomes("working")
+	if id := g.becomes("done"); id != note {
+		t.Errorf("the finished turn came as message %d, want it in message %d", id, note)
+	}
+}
+
+// The person answered at the terminal, so the message is told to be no
+// longer asked, by a change that nobody waits for. However late that one
+// is, the finished turn is what the message shows in the end.
+func TestALateHeadingDoesNotHideAFinishedTurn(t *testing.T) {
+	for range 20 {
+		g := newRichRig(t)
+		note := g.asks(askLs)
+		g.becomes("working")
+		g.becomes("done")
+		g.r.bg.Wait()
+		if html := lastEdit(g, note); !strings.HasPrefix(html, finished) {
+			t.Fatalf("the message ends up as\n%s", html)
+		}
+	}
 }
