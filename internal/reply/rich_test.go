@@ -855,3 +855,37 @@ func TestALateHeadingDoesNotHideAFinishedTurn(t *testing.T) {
 		}
 	}
 }
+
+// A message that became a finished turn shows no prompt any more. When the
+// agent asks again, even the very same thing, nothing that is done to that
+// message answers it: the new prompt has a message of its own.
+func TestAMessageThatBecameAFinishedTurnAnswersNothing(t *testing.T) {
+	cases := map[string]func(g *rig, note int64){
+		"a late tap": func(g *rig, note int64) { g.do(tap(700, 123, "key:1", note)) },
+		"a typed 1":  func(g *rig, note int64) { g.do(msg(700, 123, "1", note)) },
+		"/keys":      func(g *rig, note int64) { g.do(msg(700, 123, "/keys 1", note)) },
+		"/type":      func(g *rig, note int64) { g.do(msg(700, 123, "/type yes", note)) },
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newRichRig(t)
+			note := g.asks(askLs)
+			g.do(tap(1, 123, "key:1", note))
+			g.becomes("working")
+			if id := g.becomes("done"); id != note {
+				t.Fatalf("the finished turn came as message %d, want it in message %d", id, note)
+			}
+			if next := g.asks(askLs); next == note {
+				t.Fatal("the new prompt has no message of its own")
+			}
+			sends, keys := g.backend.typed()
+			answer(g, note)
+			if s, k := g.backend.typed(); s != sends || k != keys {
+				t.Errorf("it reached the agent: sends %q, keys %q", s, k)
+			}
+			if html := lastEdit(g, note); !strings.HasPrefix(html, finished) {
+				t.Errorf("the finished turn is headed otherwise now:\n%s", html)
+			}
+		})
+	}
+}
