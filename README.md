@@ -245,7 +245,7 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 
 ### What remains
 
-- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
+- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. With `layout = "topics"`, so do the names of the topics, see "Topics". Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
 - **Your Telegram account is the key.** Whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, keep the token out of the config file (`token = "${TELEGRAM_BOT_TOKEN}"`), and list only the machines you want to answer from a phone.
 - **There is a moment between the check and the key press.** `hc keys` has no "only if it still asks this" option, so an agent that changes its prompt in that moment gets the key. The checks above make that moment short; they cannot remove it.
 - **Six lines are not everything.** Two prompts with the same choices and the same six lines above them look the same to herdr-push. A prompt without numbered choices cannot be compared with the screen at all; for it, the first two checks are all there is.
@@ -282,6 +282,8 @@ What it does to your chat and your bot:
 - **It deletes topics, with every message in them.** That cannot be undone. A topic goes when its terminal has ended: herdr said that it finished or was removed, a list of all terminals came without it, or another terminal has its address. A lost connection to herdr deletes nothing.
 - **It remembers its topics in a file:** `~/.local/state/herdr-push/topics-<bot id>-<chat id>.json`, or under `$XDG_STATE_HOME`, readable by you alone. Telegram cannot list the topics of a chat, so this file is all herdr-push knows of them. Without it, herdr-push makes every topic again, and the earlier ones stay until you delete them by hand.
 - **A topic that you delete** is made again when its terminal next changes its name. **A topic that you make** belongs to no terminal, and herdr-push leaves it alone.
+- **A topic can exist twice.** When Telegram makes a topic and its answer does not arrive, herdr-push asks again and remembers the second one. The first stays until you delete it by hand.
+- **Telegram sees the names.** Where each terminal is, what runs in front of it and the name of your machine go to Telegram as soon as they change, for every tab, also with `screen_lines = 0`.
 
 Not every terminal gets a topic:
 

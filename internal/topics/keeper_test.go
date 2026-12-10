@@ -610,6 +610,45 @@ func TestACallCutShortByTheEndOfTheRunIsNoFailure(t *testing.T) {
 	same(t, "the next run", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
 }
 
+// A window of 28 terminals at the first start, with a Telegram that refuses
+// and fails on the way: every topic is made in the end, and none twice.
+func TestEveryTopicOfALargeWindowIsMadeOnceThoughTelegramFails(t *testing.T) {
+	g := newRig(t)
+	var all []herdr.Terminal
+	for i := range 28 {
+		all = append(all, tab(fmt.Sprintf("t%02d", i), int64(i+1), fmt.Sprintf("space / %02d", i)))
+	}
+	for i := range 40 {
+		switch i % 5 {
+		case 1:
+			g.bot.fail = append(g.bot.fail, errors.New("no route to host"))
+		case 3:
+			g.bot.fail = append(g.bot.fail, &notify.RateLimited{Method: "createForumTopic", After: 7 * time.Second})
+		default:
+			g.bot.fail = append(g.bot.fail, nil)
+		}
+	}
+	g.k.Listed("core", all)
+	asked := g.allDue()
+	saved := g.saved()
+	if len(saved) != 28 {
+		t.Fatalf("the store holds %d topics, want 28", len(saved))
+	}
+	threads, names := map[int64]bool{}, map[string]bool{}
+	for _, topic := range saved {
+		threads[topic.Thread], names[topic.Name] = true, true
+	}
+	if len(threads) != 28 || len(names) != 28 {
+		t.Errorf("%d threads and %d names for 28 terminals", len(threads), len(names))
+	}
+	// 16 of the first 40 calls failed, so 28 topics take 44 calls, and no more.
+	if len(asked) != 44 {
+		t.Errorf("Telegram was asked %d times, want 44", len(asked))
+	}
+	g.later(time.Hour)
+	same(t, "afterwards", g.allDue(), nil)
+}
+
 func TestATerminalThatEndsWhileItsTopicIsMadeLosesItRightAfter(t *testing.T) {
 	g := newRig(t)
 	g.bot.during = func(call string) {

@@ -45,7 +45,7 @@ func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, bs 
 	store := stateOf(n, bot)
 	keeper, err := topics.Open(bot, store, shortHost(os.Hostname()), log.Printf)
 	if err != nil {
-		log.Printf("topics are off: %v", err)
+		log.Printf("topics are off: %v; to start afresh, move the file away and delete its topics in Telegram by hand", err)
 		return
 	}
 	keeper.Setup = bot.EnableTopics

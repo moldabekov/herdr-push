@@ -1,0 +1,228 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yatping/herdr-push/internal/config"
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/topics"
+)
+
+// botAPI is a Bot API that takes every call about topics and records it.
+type botAPI struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (b *botAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	method := path.Base(r.URL.Path)
+	var params map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&params)
+	call := method
+	if name, ok := params["name"].(string); ok {
+		call += " " + name
+	} else if thread, ok := params["message_thread_id"].(float64); ok {
+		call += fmt.Sprintf(" %d", int64(thread))
+	}
+	b.mu.Lock()
+	b.calls = append(b.calls, call)
+	b.mu.Unlock()
+	switch method {
+	case "getMe":
+		fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true}}`)
+	case "createForumTopic":
+		fmt.Fprint(w, `{"ok":true,"result":{"message_thread_id":777,"name":"x"}}`)
+	default:
+		fmt.Fprint(w, `{"ok":true,"result":true}`)
+	}
+}
+
+func (b *botAPI) asked() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.calls)
+}
+
+// logged collects what is logged while a test runs.
+type logged struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logged) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logged) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// topicsRig is what startTopics needs: a Bot API, a service that asks for
+// topics, a state folder of its own, and the log.
+type topicsRig struct {
+	api *botAPI
+	bot *notify.Telegram
+	n   config.Notify
+	log *logged
+}
+
+func newTopicsRig(t *testing.T) *topicsRig {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	g := &topicsRig{api: &botAPI{}, log: &logged{}}
+	srv := httptest.NewServer(g.api)
+	t.Cleanup(srv.Close)
+	g.bot = &notify.Telegram{Token: "123456:secret", ChatID: "42", API: srv.URL}
+	g.n = config.Notify{Type: "telegram", ChatID: "42", Reply: true, Layout: "topics"}
+	before := log.Writer()
+	log.SetOutput(g.log)
+	t.Cleanup(func() { log.SetOutput(before) })
+	return g
+}
+
+// fakeHC returns a script that plays hc: it prints the lines of an event
+// stream, pauses where a part says "sleep <seconds>", and then stays open.
+func fakeHC(t *testing.T, parts ...string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake hc is a shell script")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n"
+	for i, part := range parts {
+		if strings.HasPrefix(part, "sleep ") {
+			script += part + "\n"
+			continue
+		}
+		file := filepath.Join(dir, fmt.Sprintf("line%d", i))
+		if err := os.WriteFile(file, []byte(part+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script += "cat '" + file + "'\n"
+	}
+	script += "exec sleep 60\n"
+	hc := filepath.Join(dir, "hc")
+	if err := os.WriteFile(hc, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return hc
+}
+
+func hcEvent(terminal, kind, data string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"event","params":{"seq":1,"terminal":%q,"type":%q,"data":%s}}`, terminal, kind, data)
+}
+
+// A tab of the window, a terminal that an agent started from it, and a tab
+// on another machine.
+const threeTerminals = `{"channel":null,"seq":10,"terminals":[` +
+	`{"address":"t1","created_ms":1765000000001,"pid":11,"parent":null,"state":"live","labels":{"where":"api / 1","herdr.space":"s1","herdr.tab":"b1"},"foreground":{"name":"zsh","pid":11,"cwd":"/w/api"},"status":null},` +
+	`{"address":"t2","created_ms":1765000000002,"pid":12,"parent":"t1","state":"live","labels":{"where":"api / 1"},"foreground":{"name":"go","pid":22,"cwd":"/w/api"},"status":null},` +
+	`{"address":"vps/t3","created_ms":1765000000003,"pid":13,"parent":null,"state":"live","labels":{"where":"ops / 1","herdr.space":"s2","herdr.tab":"b2"},"foreground":{"name":"bash","pid":13,"cwd":"/srv"},"status":null}]}`
+
+// The two halves together: what the herdr app says of its terminals becomes
+// calls to Telegram.
+func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
+	g := newTopicsRig(t)
+	core := &herdr.Core{HC: fakeHC(t,
+		threeTerminals,
+		"sleep 2", // the topic of the tab is made meanwhile
+		hcEvent("t2", "labels", `{"labels":{"where":"api / 1","herdr.tab":"b1"}}`),
+		hcEvent("t1", "foreground", `{"name":"make","pid":31,"cwd":"/w/api","argv":["make"]}`),
+		"sleep 0.3",
+		hcEvent("t1", "finished", `{"exit_code":0,"finished_ms":1765000009000}`),
+	)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !slices.Contains(g.api.asked(), "deleteForumTopic 777") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the topic of the finished terminal was never deleted; asked %q\nlog:\n%s", g.api.asked(), g.log)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	want := []string{
+		"getMe", "setMySettings",
+		"createForumTopic api / 1 (t1) · zsh @" + shortHost(os.Hostname()),
+		"deleteForumTopic 777",
+	}
+	if got := g.api.asked(); !slices.Equal(got, want) {
+		t.Errorf("asked %q\n want %q", got, want)
+	}
+	// The state file is where the README says, and holds what is left.
+	store := &topics.Store{Path: filepath.Join(os.Getenv("XDG_STATE_HOME"), "herdr-push", "topics-123456-42.json")}
+	state := topics.State{Topics: []topics.Topic{{ID: "wait"}}}
+	for deadline := time.Now().Add(5 * time.Second); len(state.Topics) != 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		var err error
+		if state, err = store.Load(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(state.Topics) != 0 || len(state.TurnedOn) != 3 {
+		t.Errorf("the state file holds %+v, want no topic and the three settings that were turned on", state)
+	}
+	if _, err := os.Stat(store.Path); err != nil {
+		t.Errorf("no state file at %s: %v", store.Path, err)
+	}
+}
+
+func TestTopicsAreOffWithoutTheHerdrApp(t *testing.T) {
+	g := newTopicsRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTopics(ctx, g.n, g.bot, []herdr.Backend{&herdr.TUI{}})
+	time.Sleep(300 * time.Millisecond)
+	if asked := g.api.asked(); len(asked) != 0 {
+		t.Errorf("asked %q of Telegram though no backend lists terminals", asked)
+	}
+	if !strings.Contains(g.log.String(), "topics are off") {
+		t.Errorf("the log does not say that topics are off: %q", g.log)
+	}
+}
+
+func TestTopicsAreOffWhenTheStateFileCannotBeRead(t *testing.T) {
+	g := newTopicsRig(t)
+	file := topics.StatePath("123456", "42")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("topics!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	core := &herdr.Core{HC: "hc"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	time.Sleep(300 * time.Millisecond)
+	if asked := g.api.asked(); len(asked) != 0 || core.Terminals != nil {
+		t.Errorf("topics were started on a state file nobody can read: asked %q", asked)
+	}
+	// The log says which file, and how to go on.
+	for _, words := range []string{"topics are off", file, "move the file away"} {
+		if !strings.Contains(g.log.String(), words) {
+			t.Errorf("the log does not say %q: %q", words, g.log)
+		}
+	}
+}
