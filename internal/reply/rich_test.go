@@ -906,3 +906,39 @@ func TestAChoiceStandsUnderWhatWasAskedAndNotInTheHeading(t *testing.T) {
 		t.Errorf("under the heading the message reads\n%s", body)
 	}
 }
+
+// The agent finishes the moment the key goes down, before the tap is done
+// with. The finished turn is written into the message first, and it has to
+// say what was chosen all the same. Nothing is sent on top to say it again.
+func TestAnAgentThatFinishesAtOnceStillShowsWhatWasChosen(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.backend.onKeys = func() {
+		g.becomes("working")
+		g.becomes("done")
+	}
+	g.do(tap(1, 123, "key:1", note))
+	if html := lastEdit(g, note); !strings.HasPrefix(html, finished) || strings.Count(html, chose1) != 1 {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+	if id := g.bot.lastID(); id != note {
+		t.Errorf("a message was sent on top: %q", g.bot.lastText())
+	}
+	if strings.Contains(g.log(), "finished turn by now") {
+		t.Errorf("a heading that came too late is no failure to report: %s", g.log())
+	}
+}
+
+// The key could not be pressed, and the person answers at the terminal, with
+// whatever choice. The finished turn must not say what was tapped here.
+func TestAChoiceThatCouldNotBePressedIsNotToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.backend.keysErr = errors.New("hc keys: timed out")
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	g.becomes("done")
+	if html := lastEdit(g, note); !strings.HasPrefix(html, finished) || strings.Contains(html, "You chose") {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+}

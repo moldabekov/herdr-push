@@ -186,7 +186,13 @@ func (t *Telegram) conclude(ctx context.Context, messageID int64, mark, what, li
 	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	heading := notify.Heading(mark + " " + r.about + ": " + what)
-	if err := t.Bot.EditRich(ctx, messageID, heading, sent); err != nil {
+	err := t.Bot.EditRich(ctx, messageID, heading, sent)
+	if errors.Is(err, notify.ErrRewritten) {
+		// The agent was faster: the message shows its finished turn, and
+		// with it what was chosen. There is nothing left to say.
+		return true
+	}
+	if err != nil {
 		t.logf("telegram replies: %v", err)
 		return false
 	}
@@ -776,6 +782,37 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	}
 }
 
+// press claims a message for a tap and presses its key. what says, for a
+// failure, how to word it.
+//
+// The bot is told of the choice before the key goes down. The agent may
+// finish at once, and the finished turn that is then written into the
+// message has to find the choice there. A key that was not pressed chose
+// nothing: the person may answer at the terminal, with another choice.
+func (t *Telegram) press(ctx context.Context, note int64, s seen, k string) (name, what string, err error) {
+	p, err := t.claim(ctx, note, s)
+	if err != nil {
+		return "", nothingPressed, err
+	}
+	t.Bot.Chose(note, choiceLine(k, labelOf(p, k)))
+	if name, err = t.choose(ctx, s, p, k); err != nil {
+		t.Bot.Chose(note, "")
+		return "", unpressed(err), err
+	}
+	return name, "", nil
+}
+
+// labelOf returns the label of the choice a prompt offers for a key, and
+// nothing when it offers none.
+func labelOf(p notify.Prompt, key string) string {
+	for _, o := range p.Options {
+		if o.Key == key {
+			return o.Label
+		}
+	}
+	return ""
+}
+
 // tapKey acts on a choice or Esc button.
 func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 	note := c.Message.MessageID
@@ -790,13 +827,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.dropButtons(ctx, note)
 		return
 	}
-	name, what := "", nothingPressed
-	p, err := t.claim(ctx, note, s)
-	if err == nil {
-		if name, err = t.choose(ctx, s, p, k); err != nil {
-			what = unpressed(err)
-		}
-	}
+	name, what, err := t.press(ctx, note, s, k)
 	switch {
 	case errors.Is(err, errEarlier):
 		t.answerTap(ctx, c, "That is not what it asks now. See the new message.")
@@ -807,11 +838,9 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.settle(ctx, note, markGone, notAnswered)
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
-		line := choiceLine(k, name)
-		t.Bot.Chose(note, line)
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
-		if !t.chosen(ctx, note, line) {
+		if !t.chosen(ctx, note, choiceLine(k, name)) {
 			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
 		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
