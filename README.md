@@ -117,6 +117,7 @@ reply = true                    # optional, see "Reply from Telegram"
 # reply_machines = ["local"]    # where a reply may act; this machine unless you list others
 # allowed_users = ["123456789"] # needed when chat_id is a group
 # layout = "plain"              # text and the screen as it is, see below
+# layout = "topics"             # a topic for every terminal, see "Topics"
 ```
 
 #### What a notification shows
@@ -244,12 +245,62 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 
 ### What remains
 
-- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
+- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. With `layout = "topics"`, so do the names of the topics, see "Topics". Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
 - **Your Telegram account is the key.** Whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, keep the token out of the config file (`token = "${TELEGRAM_BOT_TOKEN}"`), and list only the machines you want to answer from a phone.
 - **There is a moment between the check and the key press.** `hc keys` has no "only if it still asks this" option, so an agent that changes its prompt in that moment gets the key. The checks above make that moment short; they cannot remove it.
 - **Six lines are not everything.** Two prompts with the same choices and the same six lines above them look the same to herdr-push. A prompt without numbered choices cannot be compared with the screen at all; for it, the first two checks are all there is.
 - **Text and keys to an agent that does not wait.** The checks above are for an agent that waits. For one that does not, by what herdr-push knows, a reply is typed and `/keys` are pressed without them. If the agent started to ask something a moment ago, `hc send` still refuses the text, because it is never forced. `/keys` has no such safeguard, and neither has text through the herdr TUI: both can land in that new prompt.
 - **A reported failure can still land.** herdr-push gives `hc` 15 seconds; `hc send` may hold text longer than that for a draft in the terminal. If a reply says it failed, look before you send it again.
+
+## Topics
+
+With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split.
+
+```toml
+[[notify]]
+type = "telegram"
+token = "${TELEGRAM_BOT_TOKEN}"
+chat_id = "123456789"   # the chat you have with the bot
+reply = true
+layout = "topics"
+```
+
+A topic is named after its terminal, for example `⚠️ api / 1 (t7) · claude-code @mbp`:
+
+- a mark for what its agent tells: ⚠️ it waits for you, ❌ an error, ⏳ at work, ✅ a finished turn. An agent that idles has no mark, and neither has a terminal without an agent.
+- the space and the tab, and the address of the terminal
+- the agent, or else the program that runs in front, by the name herdr gives it. That name is the system's: Claude Code that herdr does not know as an agent is named by its version number.
+- the machine: its host name up to the first dot
+
+The name follows the terminal. It changes once the terminal has read the same way for three seconds, so a quick command in a shell renames nothing, and a topic is renamed once in ten seconds at most.
+
+**This is the first step: it keeps the topics, and no more.** Notifications arrive as in the rich layout, outside the topics, and you answer them there. Telegram puts a message that is in no topic into the topic it calls General. Notifications in the topic of their terminal, answers from inside a topic and starting an agent in a shell are the next steps.
+
+What it does to your chat and your bot:
+
+- **It changes settings of the bot.** When it starts, herdr-push sets three of them as it needs them: topics in the chat with the bot on (`has_topics_enabled`), the list of topics at the side on (`has_topic_sidebar`), and the right of people to make and delete topics there off (`allows_users_to_create_topics`). Where people may make topics, the Telegram apps put every message you type outside a topic into a new topic of its own, and a reply to a notification would not arrive as one. herdr-push remembers what each setting was before. Telegram's terms for bot developers put a fee on purchases with Telegram Stars in a bot that has topics; herdr-push sells nothing.
+- **It deletes topics, with every message in them.** That cannot be undone. A topic goes when its terminal has ended: herdr said that it finished or was removed, a list of all terminals came without it, or another terminal has its address. A lost connection to herdr deletes nothing.
+- **It remembers its topics in a file:** `~/.local/state/herdr-push/topics-<bot id>-<chat id>.json`, or under `$XDG_STATE_HOME`, readable by you alone. Telegram cannot list the topics of a chat, so this file is all herdr-push knows of them. Without it, herdr-push makes every topic again, and the earlier ones stay until you delete them by hand.
+- **You cannot delete a topic yourself** while people may not make topics. To remove one that herdr-push does not know, allow it for the moment in [@BotFather](https://t.me/BotFather), in the settings of the bot, delete the topic, and disallow it again. A topic of a terminal that you delete this way is made again when the terminal next changes its name.
+- **A topic can exist twice.** When Telegram makes a topic and its answer does not arrive, herdr-push asks again and remembers the second one. The first stays until you delete it.
+- **Telegram sees the names.** Where each terminal is, what runs in front of it and the name of your machine go to Telegram as soon as they change, for every tab, also with `screen_lines = 0`.
+
+Not every terminal gets a topic:
+
+- A terminal that an agent started for a job (`hc run`) has no tab in the window, and gets none.
+- Terminals on other machines get none yet. Whether herdr still lists them when the link to their machine drops is not known, and a dropped link must not delete topics.
+- A terminal that herdr gives no creation time gets none, and the log says so: it could not be told from the next terminal at its address.
+- The herdr TUI does not say which terminals there are. With the TUI alone, topics are off and the log says so.
+
+Topics are made one second apart, in the order of their places: a window with 30 terminals has its topics after half a minute. When Telegram refuses a call because the bot asks too much, herdr-push waits as long as Telegram says. After any other failure it tries again, first after two seconds, then after longer, a minute at most. Messages do not wait for topics.
+
+**The way back.** Give the service another layout, or stop herdr-push, then run:
+
+```sh
+herdr-push topics clear
+```
+
+It deletes every topic herdr-push remembers, with its messages, sets the settings of the bot that herdr-push changed back to what they were, and removes the file. When a topic cannot be deleted, it stops there and leaves the settings as they are; run it again later. Do not run it next to a herdr-push that keeps topics for the same chat: that one would make them again.
 
 ## Keep it running
 
@@ -294,6 +345,8 @@ WantedBy=default.target
   - It subscribes to `pane.created` and `pane.closed`, plus `pane.agent_status_changed` for every pane. A status subscription names one pane, so it subscribes again when panes come and go, and reconciles with `session.snapshot`.
   - Replies use `pane.send_input` and `pane.send_keys`.
 
+- **Topics:** the same stream of `hc events --json` says which terminals there are, what runs in front of each and when one ends. herdr-push keeps the topics with the Bot API calls `createForumTopic`, `editForumTopic` and `deleteForumTopic`, and reads and sets the bot's own settings with `getMe` and `setMySettings`.
+
 Remote machines that herdr-core manages show up like local ones, with addresses such as `vps/t7`.
 
 ## Status
@@ -301,6 +354,8 @@ Remote machines that herdr-core manages show up like local ones, with addresses 
 This is early. The herdr app path was tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The rules in "What a reply can and cannot do" came after that. They are covered by tests that run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal, and have not yet been run against a live bot. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
 
 The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns, with and without a side panel. Telegram accepted the program's own requests for a rich prompt, for taking its buttons away and for changing its heading with the picture kept. Those requests were sent with curl, not by a running herdr-push. A tap on a rich message was then answered end to end by a running herdr-push against a live bot: the key reached the terminal and the heading changed. For a finished turn that is written into a message, Telegram accepted the program's own request: the message took the new text and a newly uploaded picture, kept the line that says what was chosen, and lost its buttons. That request was sent with curl too. A running herdr-push then did it against a live bot: after a tap the message said at its end what was chosen, and when the agent finished, the same message took the heading of the finished turn and kept that line. By the log no new message was sent for the turn. In an earlier run the agent finished the moment it was answered; the fix for what that showed is covered by a test and was not run live again. Other agents get the picture only. How many cells a character takes was measured on the terminal of hc 0.1.23, and where Claude Code breaks a line of wide characters was not measured: another terminal may count some characters differently, and a side panel is then not left out of that screen. The `screen_lines` lines that the plain layout and the other services show are without the side panel only when five of them or more have its border; herdr-push does not read more of a screen to find out.
+
+Topics: what Telegram answers to the calls was first read with a script against a live bot. The part of herdr-push that keeps the topics then ran against a live bot with two made-up terminals. It set the three settings, made both topics, renamed one when its terminal changed, deleted the other when its terminal ended, and made a topic again that had been deleted by hand; `Clear` then deleted what was left, set the settings back and removed the file. Telegram kept the right of people to make topics off when the same call turned topics on; left to itself, turning topics on turns that right on too. The part that reads the terminals from `hc events` ran against a real herdr with a few dozen terminals: it counted them, and it reported a terminal that was started, changed and ended meanwhile. The two parts have run together only in a test, with a script in the place of `hc` and a recording Bot API: no `herdr-push watch` has kept topics for a real window yet, and nobody has looked at a chat with topics. By Telegram's documentation a notification that is in no topic is shown in the topic called General, and can be answered there while people may not make topics; nobody has looked at that in an app. Neither is what herdr reports of the terminals of another machine when the link to it drops, which is why those get no topic.
 
 Not supported yet:
 

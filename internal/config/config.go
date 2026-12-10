@@ -55,7 +55,8 @@ type Notify struct {
 	// for the one that runs herdr-push, others by name, "*" for all.
 	ReplyMachines []string `toml:"reply_machines"`
 	// Layout is how a notification looks: "rich" (laid out for reading,
-	// with a picture of the screen) unless it says "plain".
+	// with a picture of the screen) unless it says "plain". "topics" is the
+	// rich layout, and a topic for every terminal of the herdr window.
 	Layout string `toml:"layout"`
 
 	// discord, slack, webhook
@@ -266,8 +267,9 @@ func (n *Notify) checkReply() error {
 
 // The layouts of a Telegram notification.
 const (
-	layoutRich  = "rich"
-	layoutPlain = "plain"
+	layoutRich   = "rich"
+	layoutPlain  = "plain"
+	layoutTopics = "topics"
 )
 
 // checkLayout checks how a service's notifications are to look.
@@ -277,11 +279,24 @@ func (n *Notify) checkLayout() error {
 		return nil
 	case n.Type != "telegram":
 		return errors.New("layout is only for telegram")
-	case n.Layout != layoutRich && n.Layout != layoutPlain:
-		return fmt.Errorf("layout: %q is not rich or plain", n.Layout)
+	case n.Layout == layoutRich, n.Layout == layoutPlain:
+		return nil
+	case n.Layout != layoutTopics:
+		return fmt.Errorf("layout: %q is not rich, plain or topics", n.Layout)
+	case !n.Reply:
+		return errors.New(`layout = "topics" needs reply = true`)
+	}
+	// A bot has topics in the chat one person has with it. That chat's id
+	// is the person's: a positive number.
+	if id, err := strconv.ParseInt(n.ChatID, 10, 64); err != nil || id <= 0 {
+		return errors.New(`layout = "topics" is for a private chat with the bot: chat_id must be your own id, a positive number`)
 	}
 	return nil
 }
+
+// Topics reports whether the service keeps a topic for every terminal of
+// the herdr window.
+func (n Notify) Topics() bool { return n.Type == "telegram" && n.Layout == layoutTopics }
 
 // checkMachines checks where replies may act. Left out, that is the machine
 // that runs herdr-push and no other: a Telegram account that can answer is a
@@ -367,6 +382,8 @@ screen_lines = 8
 # reply_machines = ["local"]        # where a reply may act: this machine; add others by name, or "*"
 # allowed_users = ["123456789"]     # needed in a group chat: the Telegram user ids that may answer
 # layout = "rich"                   # "plain": text and screen_lines lines of the screen, no picture
+#                                   # "topics": rich, and a topic for every terminal of the herdr
+#                                   # window; needs reply = true, see "Topics" in the README
 
 # [[notify]]
 # type = "discord"

@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/yatping/herdr-push/internal/config"
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/topics"
+)
+
+// unnamedHost names a machine whose host name is not known.
+const unnamedHost = "local"
+
+// shortHost is how a machine is named in a topic: its host name up to the
+// first dot.
+func shortHost(name string, err error) string {
+	if err != nil {
+		return unnamedHost
+	}
+	if short, _, _ := strings.Cut(name, "."); short != "" {
+		return short
+	}
+	return unnamedHost
+}
+
+// stateOf returns where the topics of a Telegram service's chat are kept.
+func stateOf(n config.Notify, bot *notify.Telegram) *topics.Store {
+	return &topics.Store{Path: topics.StatePath(bot.BotID(), n.ChatID)}
+}
+
+// startTopics keeps a topic for every terminal of the herdr window, in the
+// chat of a service that asks for it. It has to run before the backends are
+// followed: the keeper must hear the first list of terminals.
+//
+// A failure here is logged, and herdr-push notifies on without topics.
+func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, bs []herdr.Backend) {
+	store := stateOf(n, bot)
+	keeper, err := topics.Open(bot, store, shortHost(os.Hostname()), log.Printf)
+	if err != nil {
+		log.Printf("topics are off: %v; to start afresh, move the file away and delete its topics in Telegram by hand", err)
+		return
+	}
+	keeper.Setup = bot.EnableTopics
+	cores := 0
+	for _, b := range bs {
+		if core, ok := b.(*herdr.Core); ok {
+			core.Terminals = keeper
+			cores++
+		}
+	}
+	if cores == 0 {
+		log.Printf("topics are off: they need the herdr app (hc); the herdr TUI does not say which terminals there are")
+		return
+	}
+	log.Printf("topics on for chat %s: one for every terminal of the herdr window, remembered in %s", n.ChatID, store.Path)
+	go keeper.Run(ctx)
+}
+
+// topicsCmd runs `herdr-push topics <sub>`.
+func topicsCmd(path, sub string) error {
+	switch sub {
+	case "clear":
+	case "":
+		return errors.New("topics needs a command: herdr-push topics clear")
+	default:
+		return fmt.Errorf("topics: unknown command %q; there is herdr-push topics clear", sub)
+	}
+	c, err := load(path)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Println("Stop a `herdr-push watch` that has layout = \"topics\" first, or give it another layout: it would make the topics again.")
+	say := func(format string, args ...any) { fmt.Printf("  "+format+"\n", args...) }
+	services := 0
+	for _, n := range c.Notify {
+		bot, ok := n.Notifier().(*notify.Telegram)
+		if !ok {
+			continue
+		}
+		services++
+		fmt.Printf("chat %s:\n", n.ChatID)
+		done, err := topics.Clear(ctx, bot, stateOf(n, bot), say)
+		if err != nil {
+			return err
+		}
+		if done.Topics == 0 && len(done.Restored) == 0 {
+			say("nothing to clear: herdr-push remembers no topic here")
+		}
+	}
+	if services == 0 {
+		fmt.Println("The config has no telegram service.")
+	}
+	return nil
+}

@@ -186,13 +186,59 @@ func TestTheTelegramLayoutIsRichUnlessPlainIsAsked(t *testing.T) {
 
 func TestLayoutMistakesAreRejected(t *testing.T) {
 	cases := map[string]string{
-		"is not rich or plain":        "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nlayout = \"fancy\"\n",
-		"layout is only for telegram": "[[notify]]\ntype = \"slack\"\nurl = \"x\"\nlayout = \"plain\"\n",
+		"is not rich, plain or topics": "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nlayout = \"fancy\"\n",
+		"layout is only for telegram":  "[[notify]]\ntype = \"slack\"\nurl = \"x\"\nlayout = \"plain\"\n",
 	}
 	for want, content := range cases {
 		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
 		}
+	}
+}
+
+// The topics layout keeps a topic for every terminal. It is the rich layout
+// otherwise, and only for a chat that one person has with the bot.
+func TestTheTopicsLayoutIsForAPrivateChatWithReplies(t *testing.T) {
+	telegram := "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nreply = true\n"
+	for layout, topics := range map[string]bool{"": false, "layout = \"rich\"\n": false, "layout = \"plain\"\n": false, "layout = \"topics\"\n": true} {
+		c, err := Load(write(t, telegram+layout))
+		if err != nil {
+			t.Fatalf("%q: %v", layout, err)
+		}
+		if got := c.Notify[0].Topics(); got != topics {
+			t.Errorf("%q: Topics() = %v, want %v", layout, got, topics)
+		}
+		if bot := c.Notify[0].Notifier().(*notify.Telegram); topics && bot.Plain {
+			t.Errorf("%q: the notifications are plain, want them laid out as in the rich layout", layout)
+		}
+	}
+	slack := Notify{Type: "slack", Layout: "topics"}
+	if slack.Topics() {
+		t.Error("a slack service keeps topics")
+	}
+}
+
+func TestTopicsLayoutMistakesAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"needs reply = true":          "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nlayout = \"topics\"\n",
+		"a private chat with the bot": "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"-100123\"\nreply = true\nallowed_users = [\"5\"]\nlayout = \"topics\"\n",
+		"layout is only for telegram": "[[notify]]\ntype = \"slack\"\nurl = \"x\"\nlayout = \"topics\"\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+	// A chat that is named, not numbered, is a channel.
+	named := "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"@somechannel\"\nreply = true\nallowed_users = [\"5\"]\nlayout = \"topics\"\n"
+	if _, err := Load(write(t, named)); err == nil || !strings.Contains(err.Error(), "a private chat with the bot") {
+		t.Errorf("a named chat: err = %v, want it refused", err)
+	}
+}
+
+func TestTheSampleNamesTheTopicsLayout(t *testing.T) {
+	if !strings.Contains(Sample, `"topics": `) {
+		t.Error("the sample config does not mention the topics layout")
 	}
 }
 
