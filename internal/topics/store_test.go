@@ -20,14 +20,15 @@ func TestWhatWasSavedIsLoaded(t *testing.T) {
 		{ID: "core/t8@1765000000002", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"},
 		{ID: "core/t7@1765000000001", Thread: 101, Name: "⚠️ api / 1 (t7) · claude-code @mbp"},
 	}
-	if err := s.Save(saved); err != nil {
+	turnedOn := []string{"has_topics_enabled", "has_topic_sidebar"}
+	if err := s.Save(State{Topics: saved, TurnedOn: turnedOn}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Topic{saved[1], saved[0]} // in the order of their ids
+	want := State{Topics: []Topic{saved[1], saved[0]}, TurnedOn: turnedOn} // the topics in the order of their ids
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("loaded %+v\n  want %+v", got, want)
 	}
@@ -35,18 +36,19 @@ func TestWhatWasSavedIsLoaded(t *testing.T) {
 
 func TestNoStateFileIsNoTopics(t *testing.T) {
 	got, err := storeIn(t).Load()
-	if err != nil || len(got) != 0 {
-		t.Errorf("Load = %+v, %v, want no topics and no error", got, err)
+	if err != nil || len(got.Topics) != 0 || len(got.TurnedOn) != 0 {
+		t.Errorf("Load = %+v, %v, want nothing and no error", got, err)
 	}
 }
 
 func TestAStateFileThatIsNotOursIsAnError(t *testing.T) {
 	for name, content := range map[string]string{
-		"not JSON":          "topics!",
-		"another version":   `{"version":2,"topics":[]}`,
-		"no version":        `{"topics":[{"id":"core/t7@1","thread":101}]}`,
-		"a topic no id":     `{"version":1,"topics":[{"id":"","thread":101}]}`,
-		"a topic no thread": `{"version":1,"topics":[{"id":"core/t7@1","thread":0}]}`,
+		"not JSON":                       "topics!",
+		"another version":                `{"version":2,"topics":[]}`,
+		"no version":                     `{"topics":[{"id":"core/t7@1","thread":101}]}`,
+		"a topic no id":                  `{"version":1,"topics":[{"id":"","thread":101}]}`,
+		"a topic no thread":              `{"version":1,"topics":[{"id":"core/t7@1","thread":0}]}`,
+		"a setting that is none of ours": `{"version":1,"topics":[],"turned_on":["can_join_groups"]}`,
 	} {
 		s := storeIn(t)
 		if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
@@ -56,7 +58,7 @@ func TestAStateFileThatIsNotOursIsAnError(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := s.Load()
-		if err == nil || !strings.Contains(err.Error(), s.Path) || got != nil {
+		if err == nil || !strings.Contains(err.Error(), s.Path) || len(got.Topics) != 0 || len(got.TurnedOn) != 0 {
 			t.Errorf("%s: Load = %+v, %v, want an error that names the file", name, got, err)
 		}
 	}
@@ -67,7 +69,7 @@ func TestTheStateFileIsForItsOwnerOnly(t *testing.T) {
 		t.Skip("no file modes")
 	}
 	s := storeIn(t)
-	if err := s.Save([]Topic{{ID: "core/t7@1", Thread: 101, Name: "x"}}); err != nil {
+	if err := s.Save(State{Topics: []Topic{{ID: "core/t7@1", Thread: 101, Name: "x"}}}); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]os.FileMode{s.Path: 0o600, filepath.Dir(s.Path): 0o700} {
@@ -84,7 +86,7 @@ func TestTheStateFileIsForItsOwnerOnly(t *testing.T) {
 func TestSavingLeavesNoTemporaryFile(t *testing.T) {
 	s := storeIn(t)
 	for i := range 3 {
-		if err := s.Save([]Topic{{ID: "core/t7@1", Thread: int64(101 + i), Name: "x"}}); err != nil {
+		if err := s.Save(State{Topics: []Topic{{ID: "core/t7@1", Thread: int64(101 + i), Name: "x"}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -99,13 +101,13 @@ func TestSavingLeavesNoTemporaryFile(t *testing.T) {
 
 func TestASaveThatFailsLeavesTheOldFile(t *testing.T) {
 	s := storeIn(t)
-	first := []Topic{{ID: "core/t7@1", Thread: 101, Name: "x"}}
+	first := State{Topics: []Topic{{ID: "core/t7@1", Thread: 101, Name: "x"}}}
 	if err := s.Save(first); err != nil {
 		t.Fatal(err)
 	}
 	// A folder where the file should go: the new content cannot take its place.
 	blocked := &Store{Path: filepath.Dir(s.Path)}
-	if err := blocked.Save([]Topic{{ID: "core/t8@2", Thread: 102, Name: "y"}}); err == nil {
+	if err := blocked.Save(State{Topics: []Topic{{ID: "core/t8@2", Thread: 102, Name: "y"}}}); err == nil {
 		t.Error("saving over a folder worked")
 	}
 	if got, err := s.Load(); err != nil || !reflect.DeepEqual(got, first) {
@@ -119,29 +121,54 @@ func TestASaveSaysWhyItFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Store{Path: filepath.Join(file, "topics.json")} // its folder is a file
-	if err := s.Save(nil); err == nil {
+	if err := s.Save(State{}); err == nil {
 		t.Error("saving into a file that is no folder worked")
+	}
+}
+
+func TestRemoveDeletesTheStateFile(t *testing.T) {
+	s := storeIn(t)
+	if err := s.Remove(); err != nil {
+		t.Errorf("removing a file that is not there: %v", err)
+	}
+	if err := s.Save(State{TurnedOn: []string{"has_topics_enabled"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.Path); !os.IsNotExist(err) {
+		t.Errorf("the state file is still there: %v", err)
 	}
 }
 
 func TestStatePathFollowsXDGStateHome(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", "/x/state")
-	if got, want := StatePath("42"), filepath.Join("/x/state", "herdr-push", "topics-42.json"); got != want {
+	if got, want := StatePath("777", "42"), filepath.Join("/x/state", "herdr-push", "topics-777-42.json"); got != want {
 		t.Errorf("StatePath = %q, want %q", got, want)
 	}
 	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("HOME", "/home/someone")
-	if got, want := StatePath("42"), filepath.Join("/home/someone", ".local", "state", "herdr-push", "topics-42.json"); got != want {
+	if got, want := StatePath("777", "42"), filepath.Join("/home/someone", ".local", "state", "herdr-push", "topics-777-42.json"); got != want {
 		t.Errorf("StatePath = %q, want %q", got, want)
 	}
 }
 
-func TestStatePathKeepsAChatIdInsideItsFolder(t *testing.T) {
+func TestTheSameChatOfAnotherBotHasItsOwnStateFile(t *testing.T) {
+	// A private chat is named by the person in it, whatever bot they talk to.
 	t.Setenv("XDG_STATE_HOME", "/x/state")
-	for _, id := range []string{"../../etc/passwd", "a/b", `a\b`, ""} {
-		got := StatePath(id)
-		if filepath.Dir(got) != filepath.Join("/x/state", "herdr-push") {
-			t.Errorf("StatePath(%q) = %q, which is outside the state folder", id, got)
+	if a, b := StatePath("777", "42"), StatePath("888", "42"); a == b {
+		t.Errorf("two bots share the state file %q", a)
+	}
+}
+
+func TestStatePathKeepsItsPartsInsideItsFolder(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "/x/state")
+	for _, part := range []string{"../../etc/passwd", "a/b", `a\b`, ""} {
+		for _, got := range []string{StatePath(part, "42"), StatePath("777", part)} {
+			if filepath.Dir(got) != filepath.Join("/x/state", "herdr-push") {
+				t.Errorf("%q is outside the state folder", got)
+			}
 		}
 	}
 }

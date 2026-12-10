@@ -188,3 +188,57 @@ func TestEnableTopicsSaysWhatFailed(t *testing.T) {
 		t.Errorf("EnableTopics = %q, %v, want the refusal of setMySettings and nothing changed", changed, err)
 	}
 }
+
+func TestDisableTopicsTurnsOffWhatItIsTold(t *testing.T) {
+	bot, api := richly(t)
+	api.answer(answers{methodSetSettings: {http.StatusOK, worked}})
+	if err := bot.DisableTopics(context.Background(), []string{"has_topics_enabled", "has_topic_sidebar"}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"has_topics_enabled": false, "has_topic_sidebar": false}
+	if got := api.last(methodSetSettings).params; !reflect.DeepEqual(got, want) {
+		t.Errorf("set %v, want exactly %v", got, want)
+	}
+}
+
+func TestDisableTopicsTouchesNoSettingThatIsNotForTopics(t *testing.T) {
+	bot, api := richly(t)
+	err := bot.DisableTopics(context.Background(), []string{"has_topics_enabled", "can_join_groups"})
+	if err == nil || !strings.Contains(err.Error(), "can_join_groups") {
+		t.Errorf("DisableTopics = %v, want a refusal that names the setting", err)
+	}
+	if n := api.count(methodSetSettings); n != 0 {
+		t.Errorf("the settings were set %d times, want never", n)
+	}
+}
+
+func TestDisableTopicsWithNothingToTurnOffAsksNothing(t *testing.T) {
+	bot, api := richly(t)
+	if err := bot.DisableTopics(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := api.count(methodSetSettings); n != 0 {
+		t.Errorf("the settings were set %d times, want never", n)
+	}
+}
+
+func TestOnlyTheThreeSettingsOfTopicsAreTopicSettings(t *testing.T) {
+	for name, want := range map[string]bool{
+		"has_topics_enabled": true, "allows_users_to_create_topics": true, "has_topic_sidebar": true,
+		"can_join_groups": false, "": false, "HAS_TOPICS_ENABLED": false,
+	} {
+		if got := IsTopicSetting(name); got != want {
+			t.Errorf("IsTopicSetting(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestBotIDIsTheNumberATokenStartsWith(t *testing.T) {
+	for token, want := range map[string]string{
+		"12345:AAsecret": "12345", "12345": "", "abc:AAsecret": "", ":AAsecret": "", "": "", "12 45:AAsecret": "",
+	} {
+		if got := (&Telegram{Token: token}).BotID(); got != want {
+			t.Errorf("BotID of a token like %q = %q, want %q", token, got, want)
+		}
+	}
+}

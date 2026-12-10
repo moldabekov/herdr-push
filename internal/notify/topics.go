@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -107,4 +108,39 @@ func (t *Telegram) EnableTopics(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return changed, nil
+}
+
+// IsTopicSetting reports whether name is one of the settings of the bot that
+// topics need.
+func IsTopicSetting(name string) bool { return slices.Contains(topicSettings, name) }
+
+// DisableTopics turns settings of the bot off again that EnableTopics turned
+// on. It takes no other setting.
+func (t *Telegram) DisableTopics(ctx context.Context, settings []string) error {
+	off := map[string]any{}
+	for _, name := range settings {
+		if !IsTopicSetting(name) {
+			return fmt.Errorf("telegram: %q is no setting that topics need, so it is left alone", name)
+		}
+		off[name] = false
+	}
+	if len(off) == 0 {
+		return nil
+	}
+	return t.Call(ctx, methodSetSettings, off, nil)
+}
+
+// BotID returns the id of the bot: the number its token starts with, which
+// is no secret. It is "" for a token that does not start with one.
+func (t *Telegram) BotID() string {
+	id, _, found := strings.Cut(t.Token, ":")
+	if !found || id == "" {
+		return ""
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return id
 }

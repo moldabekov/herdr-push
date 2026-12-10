@@ -64,6 +64,10 @@ func (b *fakeBot) DeleteTopic(_ context.Context, thread int64) error {
 	return b.call("delete %d", thread)
 }
 
+func (b *fakeBot) DisableTopics(_ context.Context, settings []string) error {
+	return b.call("turn off %s", strings.Join(settings, ","))
+}
+
 // asked returns the calls so far and forgets them.
 func (b *fakeBot) asked() []string {
 	b.mu.Lock()
@@ -88,7 +92,7 @@ func newRig(t *testing.T, stored ...Topic) *rig {
 	t.Helper()
 	g := &rig{t: t, bot: &fakeBot{}, store: storeIn(t), now: time.Unix(1_765_000_000, 0)}
 	if len(stored) > 0 {
-		if err := g.store.Save(stored); err != nil {
+		if err := g.store.Save(State{Topics: stored}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -152,11 +156,16 @@ func (g *rig) allDue() []string {
 
 func (g *rig) saved() []Topic {
 	g.t.Helper()
-	topics, err := g.store.Load()
+	return g.state().Topics
+}
+
+func (g *rig) state() State {
+	g.t.Helper()
+	state, err := g.store.Load()
 	if err != nil {
 		g.t.Fatal(err)
 	}
-	return topics
+	return state
 }
 
 func tab(address string, created int64, where string) herdr.Terminal {
@@ -738,4 +747,205 @@ func TestAKeeperWorksWithoutALog(t *testing.T) {
 	k.Seen(tab("t7", 0, "api / 1"))
 	k.Seen(tab("t7", 1, "api / 1"))
 	k.step(context.Background()) // fails, and has nowhere to say so
+}
+
+// setup is the setup of a keeper: it counts its runs and answers what it is told to.
+type setup struct {
+	runs     int
+	turnedOn []string
+	err      error
+}
+
+func (s *setup) run(context.Context) ([]string, error) {
+	s.runs++
+	return s.turnedOn, s.err
+}
+
+func TestNoTopicCallGoesOutBeforeTheSetupWorked(t *testing.T) {
+	g := newRig(t)
+	su := &setup{err: errors.New("no route to host")}
+	g.k.Setup = su.run
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	same(t, "asked", g.settle(), nil)
+	if _, wait := g.k.step(context.Background()); su.runs != 1 || wait != retryFirst {
+		t.Errorf("the setup ran %d times and is tried again in %s, want once and %s", su.runs, wait, retryFirst)
+	}
+	if !strings.Contains(g.log(), "no route to host") {
+		t.Errorf("the failed setup was not logged: %q", g.log())
+	}
+	su.err = refusal("setMySettings") // a refusal waits like any failure: without topic mode nothing else can work
+	g.later(retryFirst)
+	same(t, "asked", g.settle(), nil)
+	if _, wait := g.k.step(context.Background()); su.runs != 2 || wait != 2*retryFirst {
+		t.Errorf("the setup ran %d times and is tried again in %s, want twice and %s", su.runs, wait, 2*retryFirst)
+	}
+	su.err = nil
+	g.later(2 * retryFirst)
+	same(t, "once it worked", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	g.k.Ended("core", "t7")
+	g.allDue()
+	if su.runs != 3 {
+		t.Errorf("the setup ran %d times, want 3: not again once it worked", su.runs)
+	}
+}
+
+func TestWhatTheSetupTurnedOnIsKeptAcrossRestartsAndSaves(t *testing.T) {
+	g := newRig(t)
+	g.k.Setup = (&setup{turnedOn: []string{"has_topics_enabled", "has_topic_sidebar"}}).run
+	g.settle()
+	if got, want := g.state().TurnedOn, []string{"has_topics_enabled", "has_topic_sidebar"}; !slices.Equal(got, want) {
+		t.Fatalf("the store says %q was turned on, want %q", got, want)
+	}
+	if !strings.Contains(g.log(), "has_topic_sidebar") {
+		t.Errorf("what was turned on was not logged: %q", g.log())
+	}
+	all := []string{"has_topics_enabled", "has_topic_sidebar", "allows_users_to_create_topics"}
+	for _, start := range []struct {
+		what     string
+		turnedOn []string
+	}{
+		{"a start that turns on one more", []string{"allows_users_to_create_topics", "has_topic_sidebar"}},
+		{"a start that finds all of it on", nil},
+	} {
+		k, err := Open(g.bot, g.store, "mbp", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.Setup = (&setup{turnedOn: start.turnedOn}).run
+		k.step(context.Background())
+		k.Seen(tab("t7", 1, "api / 1"))
+		k.step(context.Background()) // makes a topic, and saves
+		if got := g.state(); !slices.Equal(got.TurnedOn, all) || len(got.Topics) != 1 {
+			t.Errorf("%s: the store holds %+v, want one topic and %q", start.what, got, all)
+		}
+	}
+}
+
+// heard collects what a Clear says.
+type heard struct{ lines []string }
+
+func (h *heard) logf(format string, args ...any) {
+	h.lines = append(h.lines, fmt.Sprintf(format, args...))
+}
+
+// clearing returns a bot, a store that holds state, and an ear for a Clear.
+func clearing(t *testing.T, state State) (*fakeBot, *Store, *heard) {
+	t.Helper()
+	store := storeIn(t)
+	if err := store.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	return &fakeBot{}, store, &heard{}
+}
+
+var twoTopics = State{
+	Topics:   []Topic{{ID: "core/t7@1", Thread: 101, Name: "api / 1 (t7) · zsh @mbp"}, {ID: "core/t8@2", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"}},
+	TurnedOn: []string{"has_topics_enabled", "has_topic_sidebar"},
+}
+
+func TestClearDeletesEveryTopicAndTurnsOffWhatWasTurnedOn(t *testing.T) {
+	bot, store, said := clearing(t, twoTopics)
+	got, err := Clear(context.Background(), bot, store, said.logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Cleared{Topics: 2, TurnedOff: twoTopics.TurnedOn}); !reflect.DeepEqual(got, want) {
+		t.Errorf("Clear = %+v, want %+v", got, want)
+	}
+	same(t, "asked", bot.asked(), []string{"delete 101", "delete 102", "turn off has_topics_enabled,has_topic_sidebar"})
+	if _, err := os.Stat(store.Path); !os.IsNotExist(err) {
+		t.Errorf("the state file is still there: %v", err)
+	}
+	if text := strings.Join(said.lines, "\n"); !strings.Contains(text, "api / 1 (t7)") || !strings.Contains(text, "has_topic_sidebar") {
+		t.Errorf("Clear did not say what it deleted and turned off: %q", text)
+	}
+}
+
+func TestClearKeepsWhatItCouldNotDeleteAndLeavesTheSettingsAlone(t *testing.T) {
+	bot, store, said := clearing(t, twoTopics)
+	bot.fail = []error{nil, errors.New("no route to host")}
+	got, err := Clear(context.Background(), bot, store, said.logf)
+	if err == nil || !strings.Contains(err.Error(), "no route to host") || got.Topics != 1 || len(got.TurnedOff) != 0 {
+		t.Errorf("Clear = %+v, %v, want one deleted and the failure", got, err)
+	}
+	// Nobody knows what deleting a topic does once topic mode is off.
+	same(t, "asked", bot.asked(), []string{"delete 101", "delete 102"})
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (State{Topics: twoTopics.Topics[1:], TurnedOn: twoTopics.TurnedOn}); !reflect.DeepEqual(state, want) {
+		t.Errorf("the store holds %+v\n  want %+v", state, want)
+	}
+}
+
+func TestClearTakesATopicThatIsGoneAsDeleted(t *testing.T) {
+	bot, store, said := clearing(t, twoTopics)
+	bot.fail = []error{fmt.Errorf("%w: gone", notify.ErrNoTopic)}
+	got, err := Clear(context.Background(), bot, store, said.logf)
+	if err != nil || got.Topics != 2 {
+		t.Errorf("Clear = %+v, %v, want both gone", got, err)
+	}
+}
+
+func TestClearWaitsOutARefusalForSendingTooMuch(t *testing.T) {
+	bot, store, said := clearing(t, twoTopics)
+	bot.fail = []error{&notify.RateLimited{Method: "deleteForumTopic", After: 20 * time.Millisecond}}
+	started := time.Now()
+	got, err := Clear(context.Background(), bot, store, said.logf)
+	if err != nil || got.Topics != 2 {
+		t.Fatalf("Clear = %+v, %v, want both gone", got, err)
+	}
+	same(t, "asked", bot.asked()[:3], []string{"delete 101", "delete 101", "delete 102"})
+	if waited := time.Since(started); waited < 20*time.Millisecond {
+		t.Errorf("waited %s, want the 20ms Telegram asked for", waited)
+	}
+}
+
+func TestClearEndsWithItsContextWhileItWaits(t *testing.T) {
+	bot, store, said := clearing(t, twoTopics)
+	bot.fail = []error{&notify.RateLimited{Method: "deleteForumTopic", After: time.Hour}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	got, err := Clear(ctx, bot, store, said.logf)
+	if !errors.Is(err, context.DeadlineExceeded) || got.Topics != 0 {
+		t.Errorf("Clear = %+v, %v, want nothing deleted and the end of the context", got, err)
+	}
+	if state, _ := store.Load(); len(state.Topics) != 2 {
+		t.Errorf("the store holds %+v, want both topics still", state)
+	}
+}
+
+func TestClearKeepsTheRecordOfASettingItCouldNotTurnOff(t *testing.T) {
+	bot, store, said := clearing(t, State{TurnedOn: []string{"has_topics_enabled"}})
+	bot.fail = []error{errors.New("no route to host")}
+	got, err := Clear(context.Background(), bot, store, said.logf)
+	if err == nil || len(got.TurnedOff) != 0 {
+		t.Errorf("Clear = %+v, %v, want the failure and nothing turned off", got, err)
+	}
+	if state, _ := store.Load(); !slices.Equal(state.TurnedOn, []string{"has_topics_enabled"}) {
+		t.Errorf("the store holds %+v, want the record kept for the next try", state)
+	}
+}
+
+func TestClearWithNothingToClearAsksNothing(t *testing.T) {
+	bot, store := &fakeBot{}, storeIn(t)
+	got, err := Clear(context.Background(), bot, store, nil)
+	if err != nil || got.Topics != 0 || len(got.TurnedOff) != 0 {
+		t.Errorf("Clear = %+v, %v, want nothing done", got, err)
+	}
+	same(t, "asked", bot.asked(), nil)
+}
+
+func TestClearSaysWhyAStateFileCannotBeUsed(t *testing.T) {
+	store := storeIn(t)
+	if err := os.MkdirAll(filepath.Dir(store.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Path, []byte("topics!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Clear(context.Background(), &fakeBot{}, store, nil); err == nil || !strings.Contains(err.Error(), store.Path) {
+		t.Errorf("Clear = %v, want an error that names the file", err)
+	}
 }

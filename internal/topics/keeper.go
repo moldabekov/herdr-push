@@ -55,26 +55,33 @@ type Keeper struct {
 	Host  string // names this machine in a topic's name
 	Logf  func(format string, args ...any)
 	Now   func() time.Time // time.Now unless set (for tests)
+	// Setup, when set, turns on what topics need of the bot and returns the
+	// settings it turned on; (*notify.Telegram).EnableTopics is one. No call
+	// about a topic is made before it has worked once. What it turned on is
+	// remembered in the store.
+	Setup func(ctx context.Context) (turnedOn []string, err error)
 
-	mu      sync.Mutex
-	terms   map[string]herdr.Terminal // by ID: the terminals that are followed
-	at      map[string]string         // terminal key -> the ID of the terminal there
-	have    map[string]Topic          // by ID: the topics there are
-	ended   map[string]bool           // by ID: terminals that have ended
-	renamed map[string]time.Time      // by ID: when the topic was last renamed
-	since   map[string]time.Time      // by ID: since when the terminal reads as it does now
-	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
-	warned  map[string]bool           // terminal keys a warning was logged for
-	created time.Time                 // when a topic was last made
-	hold    time.Time                 // nothing is asked of Telegram before this
-	failed  int                       // calls that failed in a row
-	unsaved bool                      // the store does not hold what have does
-	wake    chan struct{}
+	mu       sync.Mutex
+	terms    map[string]herdr.Terminal // by ID: the terminals that are followed
+	at       map[string]string         // terminal key -> the ID of the terminal there
+	have     map[string]Topic          // by ID: the topics there are
+	ended    map[string]bool           // by ID: terminals that have ended
+	renamed  map[string]time.Time      // by ID: when the topic was last renamed
+	since    map[string]time.Time      // by ID: since when the terminal reads as it does now
+	refused  map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
+	warned   map[string]bool           // terminal keys a warning was logged for
+	created  time.Time                 // when a topic was last made
+	hold     time.Time                 // nothing is asked of Telegram before this
+	failed   int                       // calls that failed in a row
+	unsaved  bool                      // the store does not hold what have and turnedOn do
+	ready    bool                      // the setup has worked
+	turnedOn []string                  // the settings of the bot a setup turned on, now or in an earlier run
+	wake     chan struct{}
 }
 
 // Open returns a keeper that knows the topics its store holds.
 func Open(bot Bot, store *Store, host string, logf func(format string, args ...any)) (*Keeper, error) {
-	stored, err := store.Load()
+	state, err := store.Load()
 	if err != nil {
 		return nil, err
 	}
@@ -83,9 +90,9 @@ func Open(bot Bot, store *Store, host string, logf func(format string, args ...a
 		terms: map[string]herdr.Terminal{}, at: map[string]string{}, have: map[string]Topic{},
 		ended: map[string]bool{}, renamed: map[string]time.Time{}, refused: map[string]time.Time{},
 		since: map[string]time.Time{}, warned: map[string]bool{},
-		wake: make(chan struct{}, 1),
+		turnedOn: state.TurnedOn, wake: make(chan struct{}, 1),
 	}
-	for _, t := range stored {
+	for _, t := range state.Topics {
 		k.have[t.ID] = t
 		k.at[keyOf(t.ID)] = t.ID
 	}
@@ -250,17 +257,27 @@ func (k *Keeper) Run(ctx context.Context) {
 
 // job is one call to Telegram.
 type job struct {
-	kind   string // jobDelete, jobCreate or jobRename
-	id     string // the terminal
-	thread int64  // its topic; what a creation returned
-	name   string // the name to give
+	kind     string   // jobSetup, jobDelete, jobCreate or jobRename
+	id       string   // the terminal
+	thread   int64    // its topic; what a creation returned
+	name     string   // the name to give
+	turnedOn []string // what a setup turned on
 }
 
 const (
+	jobSetup  = "setup"
 	jobDelete = "delete"
 	jobCreate = "create"
 	jobRename = "rename"
 )
+
+// what says what a job is, for the log.
+func (j *job) what() string {
+	if j.kind == jobSetup {
+		return "turning on what topics need of the bot"
+	}
+	return j.kind + " for " + keyOf(j.id)
+}
 
 // step does at most one thing that is due. It reports whether it did, and
 // otherwise in how long something will be due; 0 when nothing is in sight.
@@ -282,24 +299,24 @@ func (k *Keeper) step(ctx context.Context) (did bool, wait time.Duration) {
 	}
 	k.mu.Lock()
 	k.done(j, err, k.now())
-	var topics []Topic
+	state := State{TurnedOn: slices.Clone(k.turnedOn)}
 	if k.unsaved {
 		for _, t := range k.have {
-			topics = append(topics, t)
+			state.Topics = append(state.Topics, t)
 		}
 	}
 	unsaved := k.unsaved
 	k.mu.Unlock()
 	if unsaved {
-		k.save(topics)
+		k.save(state)
 	}
 	return true, 0
 }
 
-// save writes the topics to the store. A keeper that cannot save goes on
+// save writes the state to the store. A keeper that cannot save goes on
 // with what it knows, and saves with the next change.
-func (k *Keeper) save(topics []Topic) {
-	err := k.Store.Save(topics)
+func (k *Keeper) save(state State) {
+	err := k.Store.Save(state)
 	if err != nil {
 		k.logf("topics: not saved, so a restart now would not find every topic: %v", err)
 	}
@@ -313,6 +330,10 @@ func (k *Keeper) do(ctx context.Context, j *job) error {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	switch j.kind {
+	case jobSetup:
+		turnedOn, err := k.Setup(ctx)
+		j.turnedOn = turnedOn
+		return err
 	case jobDelete:
 		return k.Bot.DeleteTopic(ctx, j.thread)
 	case jobCreate:
@@ -324,10 +345,13 @@ func (k *Keeper) do(ctx context.Context, j *job) error {
 	}
 }
 
-// next returns the job that is due now: a deletion before a creation before
-// a rename. Without one it returns in how long one will be due, 0 when none
-// is in sight. k.mu is held.
+// next returns the job that is due now: the setup before everything, then a
+// deletion before a creation before a rename. Without one it returns in how
+// long one will be due, 0 when none is in sight. k.mu is held.
 func (k *Keeper) next(now time.Time) (*job, time.Duration) {
+	if k.Setup != nil && !k.ready {
+		return &job{kind: jobSetup}, 0
+	}
 	remove, removeIn := k.deletion(now)
 	if remove != nil {
 		return remove, 0
@@ -459,10 +483,10 @@ func (k *Keeper) done(j *job, err error, now time.Time) {
 		delete(k.have, j.id)
 		delete(k.renamed, j.id)
 		k.unsaved = true
-	case errors.As(err, &refusal) && j.kind != jobCreate:
+	case errors.As(err, &refusal) && (j.kind == jobRename || j.kind == jobDelete):
 		// Telegram has something against this call about this topic. The
-		// other topics do not wait for it. A refused creation is another
-		// matter: there it is the chat that takes no topic.
+		// other topics do not wait for it. A refused creation or setup is
+		// another matter: there it is the chat that takes no topic.
 		k.refused[j.id] = now.Add(retryMost)
 		k.logf("topics: Telegram refused to %s the topic of %s, trying again in %s: %v", j.kind, keyOf(j.id), retryMost, err)
 	default:
@@ -474,6 +498,14 @@ func (k *Keeper) done(j *job, err error, now time.Time) {
 func (k *Keeper) succeeded(j *job, now time.Time) {
 	k.unsaved = true
 	switch j.kind {
+	case jobSetup:
+		k.ready = true
+		for _, name := range j.turnedOn {
+			if !slices.Contains(k.turnedOn, name) {
+				k.turnedOn = append(k.turnedOn, name)
+			}
+			k.logf("topics: turned on %s of the bot; `herdr-push topics clear` turns it off again", name)
+		}
 	case jobDelete:
 		ended := k.ended[j.id]
 		delete(k.have, j.id)
@@ -499,7 +531,7 @@ func (k *Keeper) wait(j *job, err error, now time.Time) {
 	var refusal *notify.RateLimited
 	if errors.As(err, &refusal) {
 		k.hold = now.Add(refusal.After)
-		k.logf("topics: %s for %s has to wait %s: %v", j.kind, keyOf(j.id), refusal.After, err)
+		k.logf("topics: %s has to wait %s: %v", j.what(), refusal.After, err)
 		return
 	}
 	pause := retryMost
@@ -508,5 +540,5 @@ func (k *Keeper) wait(j *job, err error, now time.Time) {
 	}
 	k.failed++
 	k.hold = now.Add(pause)
-	k.logf("topics: %s for %s failed, trying again in %s: %v", j.kind, keyOf(j.id), pause, err)
+	k.logf("topics: %s failed, trying again in %s: %v", j.what(), pause, err)
 }
