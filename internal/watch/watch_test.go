@@ -1120,3 +1120,26 @@ func TestANotificationSaysWhenItsTurnBegan(t *testing.T) {
 		t.Errorf("turns nobody saw begin: %+v", seen.got[3:])
 	}
 }
+
+// While the stream was down a turn may have ended and another begun. So a
+// turn that runs when the stream comes back is one nobody saw begin, even
+// if a turn of that agent was seen to begin before.
+func TestATurnThatRunsAfterTheStreamWasLostHasNoKnownStart(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	seen := &fakeNotifier{name: "seen"}
+	w := &Watcher{
+		Targets: []Target{{Notifier: seen, Wants: func(string) bool { return true }}},
+		Now:     func() time.Time { return now },
+		Logf:    func(string, ...any) {},
+	}
+	w.Observe(agent("t1", "idle"), false)
+	w.Observe(agent("t1", "working"), false)
+	w.lost("core")
+	w.Observe(agent("t1", "working"), true) // the list that comes with the new stream
+	a := agent("t1", "done")
+	ev, rev, _ := w.observe(a, false)
+	w.Notify(context.Background(), nil, a, ev, rev)
+	if len(seen.got) != 1 || !seen.got[0].Started.IsZero() {
+		t.Errorf("the finished turn says it began at %+v", seen.got)
+	}
+}

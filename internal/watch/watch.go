@@ -149,6 +149,9 @@ func (w *Watcher) lost(backend string) {
 	for key, a := range w.seen {
 		if a.Source == backend {
 			w.rev[key]++
+			// A turn may end and the next begin unseen. The one that runs
+			// when the stream is back is not known to be the one that began.
+			delete(w.turn, key)
 		}
 	}
 }
