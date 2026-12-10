@@ -129,9 +129,9 @@ func (k *Keeper) nudge() {
 }
 
 // wanted reports whether a terminal gets a topic: a tab of the window, on
-// this machine. Whether hc lists the terminals of other machines, and what
-// it says when the link to one drops, is not known; a link that drops must
-// not look like a terminal that ended.
+// this machine. hc lists the terminals of other machines too. What it says
+// of them when the link to their machine drops is not known, and a link that
+// drops must not look like terminals that ended.
 func wanted(t herdr.Terminal) bool {
 	return t.Window && notify.Machine(t.Address) == ""
 }
