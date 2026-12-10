@@ -1,0 +1,501 @@
+package topics
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+)
+
+// Bot is what a keeper needs of Telegram. *notify.Telegram is one.
+type Bot interface {
+	CreateTopic(ctx context.Context, name string) (int64, error)
+	RenameTopic(ctx context.Context, thread int64, name string) error
+	DeleteTopic(ctx context.Context, thread int64) error
+}
+
+const (
+	// renameEvery is the least time between two renames of one topic. A
+	// terminal can change faster than anyone reads its name.
+	renameEvery = 10 * time.Second
+	// createEvery is the least time between two creations, so that a start
+	// with many terminals does not run into Telegram's limits.
+	createEvery = time.Second
+	// After a call that failed nothing is asked of Telegram for retryFirst,
+	// and for twice as long after each failure that follows, up to retryMost.
+	retryFirst = 2 * time.Second
+	retryMost  = time.Minute
+	// callTimeout is the time one call gets.
+	callTimeout = 30 * time.Second
+)
+
+// Keeper keeps one topic for every terminal of the herdr window: it makes
+// the topic when the terminal is seen, names it after what the terminal
+// does, and deletes it when the terminal has ended.
+//
+// It is a herdr.TerminalObserver. What it hears only changes what it knows;
+// Run does the work, one call to Telegram at a time.
+//
+// Deleting a topic cannot be undone, so a terminal counts as ended only when
+// herdr said so, when a list of all terminals arrived without it, or when
+// another terminal has its address. A stream that is lost ends nothing.
+type Keeper struct {
+	Bot   Bot
+	Store *Store
+	Host  string // names this machine in a topic's name
+	Logf  func(format string, args ...any)
+	Now   func() time.Time // time.Now unless set (for tests)
+
+	mu      sync.Mutex
+	terms   map[string]herdr.Terminal // by ID: the terminals that are followed
+	at      map[string]string         // terminal key -> the ID of the terminal there
+	have    map[string]Topic          // by ID: the topics there are
+	ended   map[string]bool           // by ID: terminals that have ended
+	renamed map[string]time.Time      // by ID: when the topic was last renamed
+	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
+	warned  map[string]bool           // terminal keys a warning was logged for
+	created time.Time                 // when a topic was last made
+	hold    time.Time                 // nothing is asked of Telegram before this
+	failed  int                       // calls that failed in a row
+	unsaved bool                      // the store does not hold what have does
+	wake    chan struct{}
+}
+
+// Open returns a keeper that knows the topics its store holds.
+func Open(bot Bot, store *Store, host string, logf func(format string, args ...any)) (*Keeper, error) {
+	stored, err := store.Load()
+	if err != nil {
+		return nil, err
+	}
+	k := &Keeper{
+		Bot: bot, Store: store, Host: host, Logf: logf,
+		terms: map[string]herdr.Terminal{}, at: map[string]string{}, have: map[string]Topic{},
+		ended: map[string]bool{}, renamed: map[string]time.Time{}, refused: map[string]time.Time{},
+		warned: map[string]bool{},
+		wake:   make(chan struct{}, 1),
+	}
+	for _, t := range stored {
+		k.have[t.ID] = t
+		k.at[keyOf(t.ID)] = t.ID
+	}
+	return k, nil
+}
+
+// keyOf returns the terminal key of an ID: what stands before its "@".
+func keyOf(id string) string {
+	if i := strings.LastIndexByte(id, '@'); i >= 0 {
+		return id[:i]
+	}
+	return id
+}
+
+func (k *Keeper) logf(format string, args ...any) {
+	if k.Logf != nil {
+		k.Logf(format, args...)
+	}
+}
+
+func (k *Keeper) now() time.Time {
+	if k.Now != nil {
+		return k.Now()
+	}
+	return time.Now()
+}
+
+// nudge tells Run that there may be something to do.
+func (k *Keeper) nudge() {
+	select {
+	case k.wake <- struct{}{}:
+	default: // it has been told already
+	}
+}
+
+// wanted reports whether a terminal gets a topic: a tab of the window, on
+// this machine. Whether hc lists the terminals of other machines, and what
+// it says when the link to one drops, is not known; a link that drops must
+// not look like a terminal that ended.
+func wanted(t herdr.Terminal) bool {
+	return t.Window && notify.Machine(t.Address) == ""
+}
+
+// Listed takes every live terminal of a source. A terminal of that source
+// that is known, from the stream or from the store, and not listed has ended.
+func (k *Keeper) Listed(source string, all []herdr.Terminal) {
+	k.mu.Lock()
+	listed := map[string]bool{}
+	for _, t := range all {
+		listed[t.ID()] = true
+	}
+	for _, id := range k.known() {
+		if strings.HasPrefix(id, source+"/") && !listed[id] {
+			k.ended[id] = true
+		}
+	}
+	for _, t := range all {
+		k.see(t)
+	}
+	k.mu.Unlock()
+	k.nudge()
+}
+
+// known returns the ID of every terminal that is followed or has a topic.
+// k.mu is held.
+func (k *Keeper) known() []string {
+	ids := make([]string, 0, len(k.terms)+len(k.have))
+	for id := range k.terms {
+		ids = append(ids, id)
+	}
+	for id := range k.have {
+		if _, also := k.terms[id]; !also {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// Seen takes one terminal that is new or has changed.
+func (k *Keeper) Seen(t herdr.Terminal) {
+	k.mu.Lock()
+	k.see(t)
+	k.mu.Unlock()
+	k.nudge()
+}
+
+// see records a terminal. k.mu is held.
+func (k *Keeper) see(t herdr.Terminal) {
+	key := t.Key()
+	if t.Created == 0 {
+		// Without it, the terminal cannot be told from the next one that
+		// gets its address, and that one would inherit its topic.
+		if !k.warned[key] {
+			k.warned[key] = true
+			k.logf("topics: %s gets no topic: herdr does not say when it was created", key)
+		}
+		return
+	}
+	id := t.ID()
+	if prev, ok := k.at[key]; ok && prev != id {
+		k.ended[prev] = true // the address belongs to another terminal now
+	}
+	if _, has := k.have[id]; !has && !wanted(t) {
+		if _, followed := k.terms[id]; followed {
+			// It was to get a topic and is no tab any more. A topic that is
+			// being made for it right now goes the way of an ended one's.
+			k.ended[id] = true
+		} else {
+			delete(k.at, key) // nobody with a topic lives here any more
+		}
+		return
+	}
+	k.at[key] = id
+	k.terms[id] = t
+	delete(k.ended, id) // it lives: herdr may start a terminal again
+}
+
+// Ended takes that the terminal at an address finished or was removed.
+func (k *Keeper) Ended(source, address string) {
+	k.mu.Lock()
+	if id, ok := k.at[source+"/"+address]; ok {
+		k.ended[id] = true
+	}
+	k.mu.Unlock()
+	k.nudge()
+}
+
+// Thread returns the topic of the terminal that lives at an address now.
+func (k *Keeper) Thread(source, address string) (int64, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	id, ok := k.at[source+"/"+address]
+	if !ok || k.ended[id] {
+		return 0, false
+	}
+	t, ok := k.have[id]
+	return t.Thread, ok
+}
+
+// Run does what is due, one call at a time, until ctx ends.
+func (k *Keeper) Run(ctx context.Context) {
+	for ctx.Err() == nil {
+		did, wait := k.step(ctx)
+		if did {
+			continue
+		}
+		var timer <-chan time.Time
+		if wait > 0 {
+			timer = time.After(wait)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-k.wake:
+		case <-timer:
+		}
+	}
+}
+
+// job is one call to Telegram.
+type job struct {
+	kind   string // jobDelete, jobCreate or jobRename
+	id     string // the terminal
+	thread int64  // its topic; what a creation returned
+	name   string // the name to give
+}
+
+const (
+	jobDelete = "delete"
+	jobCreate = "create"
+	jobRename = "rename"
+)
+
+// step does at most one thing that is due. It reports whether it did, and
+// otherwise in how long something will be due; 0 when nothing is in sight.
+func (k *Keeper) step(ctx context.Context) (did bool, wait time.Duration) {
+	k.mu.Lock()
+	now := k.now()
+	if left := k.hold.Sub(now); left > 0 {
+		k.mu.Unlock()
+		return false, left
+	}
+	j, wait := k.next(now)
+	k.mu.Unlock()
+	if j == nil {
+		return false, wait
+	}
+	err := k.do(ctx, j)
+	if err != nil && ctx.Err() != nil {
+		return false, 0 // cut short by the end of the run: no failure, and nothing to wait for
+	}
+	k.mu.Lock()
+	k.done(j, err, k.now())
+	var topics []Topic
+	if k.unsaved {
+		for _, t := range k.have {
+			topics = append(topics, t)
+		}
+	}
+	unsaved := k.unsaved
+	k.mu.Unlock()
+	if unsaved {
+		k.save(topics)
+	}
+	return true, 0
+}
+
+// save writes the topics to the store. A keeper that cannot save goes on
+// with what it knows, and saves with the next change.
+func (k *Keeper) save(topics []Topic) {
+	err := k.Store.Save(topics)
+	if err != nil {
+		k.logf("topics: not saved, so a restart now would not find every topic: %v", err)
+	}
+	k.mu.Lock()
+	k.unsaved = err != nil
+	k.mu.Unlock()
+}
+
+// do makes the call of a job.
+func (k *Keeper) do(ctx context.Context, j *job) error {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	switch j.kind {
+	case jobDelete:
+		return k.Bot.DeleteTopic(ctx, j.thread)
+	case jobCreate:
+		thread, err := k.Bot.CreateTopic(ctx, j.name)
+		j.thread = thread
+		return err
+	default:
+		return k.Bot.RenameTopic(ctx, j.thread, j.name)
+	}
+}
+
+// next returns the job that is due now: a deletion before a creation before
+// a rename. Without one it returns in how long one will be due, 0 when none
+// is in sight. k.mu is held.
+func (k *Keeper) next(now time.Time) (*job, time.Duration) {
+	remove, removeIn := k.deletion(now)
+	if remove != nil {
+		return remove, 0
+	}
+	create, createIn := k.creation(now)
+	if create != nil {
+		return create, 0
+	}
+	rename, renameIn := k.rename(now)
+	if rename != nil {
+		return rename, 0
+	}
+	return nil, sooner(sooner(removeIn, createIn), renameIn)
+}
+
+// sooner returns the shorter of two waits, where 0 is no wait at all.
+func sooner(a, b time.Duration) time.Duration {
+	switch {
+	case a <= 0:
+		return b
+	case b <= 0:
+		return a
+	}
+	return min(a, b)
+}
+
+// deletion returns the deletion of the topic of a terminal that has ended.
+// An ended terminal without a topic is forgotten here and nowhere else: one
+// whose topic is being made keeps its mark until the topic is there to be
+// deleted. Without a deletion that is due it returns in how long one will
+// be. k.mu is held.
+func (k *Keeper) deletion(now time.Time) (*job, time.Duration) {
+	var due []string
+	var soonest time.Duration
+	for id := range k.ended {
+		if _, has := k.have[id]; !has {
+			k.forget(id)
+			continue
+		}
+		if left := k.refused[id].Sub(now); left > 0 {
+			soonest = sooner(soonest, left)
+			continue
+		}
+		due = append(due, id)
+	}
+	if len(due) == 0 {
+		return nil, soonest
+	}
+	id := slices.Min(due)
+	return &job{kind: jobDelete, id: id, thread: k.have[id].Thread}, 0
+}
+
+// forget drops everything about a terminal. k.mu is held.
+func (k *Keeper) forget(id string) {
+	if key := keyOf(id); k.at[key] == id {
+		delete(k.at, key)
+	}
+	delete(k.terms, id)
+	delete(k.ended, id)
+	delete(k.renamed, id)
+	delete(k.refused, id)
+	delete(k.have, id)
+}
+
+// creation returns the creation of a topic for a terminal that has none, in
+// the order of their places, or in how long the next one may be made.
+// k.mu is held.
+func (k *Keeper) creation(now time.Time) (*job, time.Duration) {
+	var without []herdr.Terminal
+	for id, t := range k.terms {
+		// An ended terminal without a topic is not among them: the search
+		// for a deletion, which comes first, has forgotten it.
+		if _, has := k.have[id]; !has {
+			without = append(without, t)
+		}
+	}
+	if len(without) == 0 {
+		return nil, 0
+	}
+	if left := createEvery - now.Sub(k.created); left > 0 {
+		return nil, left
+	}
+	first := slices.MinFunc(without, func(a, b herdr.Terminal) int {
+		return cmp.Or(cmp.Compare(a.Where, b.Where), cmp.Compare(a.Address, b.Address), cmp.Compare(a.Created, b.Created))
+	})
+	return &job{kind: jobCreate, id: first.ID(), name: Name(first, k.Host)}, 0
+}
+
+// rename returns the rename of a topic whose terminal reads differently by
+// now, or in how long the next one may be renamed. k.mu is held.
+func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
+	var due []string
+	var soonest time.Duration
+	for id, t := range k.terms {
+		topic, has := k.have[id]
+		// The topic of an ended terminal is not renamed either: its deletion
+		// comes first, and when Telegram refused that, the topic waits.
+		if !has || topic.Name == Name(t, k.Host) {
+			continue
+		}
+		if left := max(renameEvery-now.Sub(k.renamed[id]), k.refused[id].Sub(now)); left > 0 {
+			soonest = sooner(soonest, left)
+			continue
+		}
+		due = append(due, id)
+	}
+	if len(due) == 0 {
+		return nil, soonest
+	}
+	id := slices.Min(due)
+	return &job{kind: jobRename, id: id, thread: k.have[id].Thread, name: Name(k.terms[id], k.Host)}, 0
+}
+
+// done records what became of a job. k.mu is held.
+func (k *Keeper) done(j *job, err error, now time.Time) {
+	gone := errors.Is(err, notify.ErrNoTopic)
+	var refusal *notify.Rejected
+	switch {
+	case err == nil, gone && j.kind == jobDelete:
+		k.failed = 0
+		k.succeeded(j, now)
+	case gone:
+		// Someone deleted the topic by hand. Its terminal lives, so it gets
+		// a new one.
+		k.logf("topics: the topic of %s is gone, so it is made again", keyOf(j.id))
+		delete(k.have, j.id)
+		delete(k.renamed, j.id)
+		k.unsaved = true
+	case errors.As(err, &refusal) && j.kind != jobCreate:
+		// Telegram has something against this call about this topic. The
+		// other topics do not wait for it. A refused creation is another
+		// matter: there it is the chat that takes no topic.
+		k.refused[j.id] = now.Add(retryMost)
+		k.logf("topics: Telegram refused to %s the topic of %s, trying again in %s: %v", j.kind, keyOf(j.id), retryMost, err)
+	default:
+		k.wait(j, err, now)
+	}
+}
+
+// succeeded records a call that Telegram took. k.mu is held.
+func (k *Keeper) succeeded(j *job, now time.Time) {
+	k.unsaved = true
+	switch j.kind {
+	case jobDelete:
+		ended := k.ended[j.id]
+		delete(k.have, j.id)
+		delete(k.renamed, j.id)
+		if ended {
+			k.forget(j.id)
+		}
+	case jobCreate:
+		k.have[j.id] = Topic{ID: j.id, Thread: j.thread, Name: j.name}
+		k.created = now
+	default:
+		t := k.have[j.id]
+		t.Name = j.name
+		k.have[j.id] = t
+		k.renamed[j.id] = now
+	}
+}
+
+// wait records a call that failed, and holds every call back for a while:
+// as long as Telegram says when it refused for sending too much, else longer
+// with every failure in a row. k.mu is held.
+func (k *Keeper) wait(j *job, err error, now time.Time) {
+	var refusal *notify.RateLimited
+	if errors.As(err, &refusal) {
+		k.hold = now.Add(refusal.After)
+		k.logf("topics: %s for %s has to wait %s: %v", j.kind, keyOf(j.id), refusal.After, err)
+		return
+	}
+	pause := retryMost
+	if k.failed < 6 { // retryFirst << 5 is the last that is under retryMost
+		pause = min(retryFirst<<k.failed, retryMost)
+	}
+	k.failed++
+	k.hold = now.Add(pause)
+	k.logf("topics: %s for %s failed, trying again in %s: %v", j.kind, keyOf(j.id), pause, err)
+}

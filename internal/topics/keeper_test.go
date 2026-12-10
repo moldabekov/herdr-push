@@ -1,0 +1,708 @@
+package topics
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/yatping/herdr-push/internal/notify"
+)
+
+// fakeBot is the Telegram side of a keeper: it records what it is asked and
+// hands out threads from 101 on.
+type fakeBot struct {
+	mu     sync.Mutex
+	calls  []string
+	thread int64
+	fail   []error           // what the next calls answer, in order; nil works
+	during func(call string) // runs inside a call
+}
+
+func (b *fakeBot) call(format string, args ...any) error {
+	call := fmt.Sprintf(format, args...)
+	b.mu.Lock()
+	b.calls = append(b.calls, call)
+	var err error
+	if len(b.fail) > 0 {
+		err, b.fail = b.fail[0], b.fail[1:]
+	}
+	during := b.during
+	b.mu.Unlock()
+	if during != nil {
+		during(call)
+	}
+	return err
+}
+
+func (b *fakeBot) CreateTopic(_ context.Context, name string) (int64, error) {
+	if err := b.call("create %s", name); err != nil {
+		return 0, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.thread == 0 {
+		b.thread = 100
+	}
+	b.thread++
+	return b.thread, nil
+}
+
+func (b *fakeBot) RenameTopic(_ context.Context, thread int64, name string) error {
+	return b.call("rename %d %s", thread, name)
+}
+
+func (b *fakeBot) DeleteTopic(_ context.Context, thread int64) error {
+	return b.call("delete %d", thread)
+}
+
+// asked returns the calls so far and forgets them.
+func (b *fakeBot) asked() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.calls
+	b.calls = nil
+	return out
+}
+
+// rig is a keeper with its bot, its store and a clock the test moves.
+type rig struct {
+	t     *testing.T
+	k     *Keeper
+	bot   *fakeBot
+	store *Store
+	mu    sync.Mutex
+	now   time.Time
+	logs  []string
+}
+
+func newRig(t *testing.T, stored ...Topic) *rig {
+	t.Helper()
+	g := &rig{t: t, bot: &fakeBot{}, store: storeIn(t), now: time.Unix(1_765_000_000, 0)}
+	if len(stored) > 0 {
+		if err := g.store.Save(stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := Open(g.bot, g.store, "mbp", func(format string, args ...any) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.logs = append(g.logs, fmt.Sprintf(format, args...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Now = func() time.Time {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.now
+	}
+	g.k = k
+	return g
+}
+
+func (g *rig) later(d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.now = g.now.Add(d)
+}
+
+func (g *rig) log() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return strings.Join(g.logs, "\n")
+}
+
+// settle lets the keeper do everything that is due now, and returns what it
+// asked of Telegram.
+func (g *rig) settle() []string {
+	g.t.Helper()
+	for range 200 {
+		if did, _ := g.k.step(context.Background()); !did {
+			return g.bot.asked()
+		}
+	}
+	g.t.Fatal("the keeper never came to rest")
+	return nil
+}
+
+// allDue is settle that also lets the pauses between creations pass.
+func (g *rig) allDue() []string {
+	g.t.Helper()
+	var asked []string
+	for range 200 {
+		asked = append(asked, g.settle()...)
+		_, wait := g.k.step(context.Background())
+		if wait <= 0 {
+			return append(asked, g.bot.asked()...)
+		}
+		g.later(wait)
+	}
+	g.t.Fatal("the keeper never came to rest")
+	return nil
+}
+
+func (g *rig) saved() []Topic {
+	g.t.Helper()
+	topics, err := g.store.Load()
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return topics
+}
+
+func tab(address string, created int64, where string) herdr.Terminal {
+	return herdr.Terminal{Source: "core", Address: address, Created: created, Where: where, Window: true, Program: "zsh", OwnFront: true}
+}
+
+func same(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s:\n   got %q\n  want %q", what, got, want)
+	}
+}
+
+func TestATopicIsMadeForEveryTerminalOfTheWindow(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
+	same(t, "asked", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp", "create api / 2 (t8) · zsh @mbp"})
+	want := []Topic{
+		{ID: "core/t7@1", Thread: 101, Name: "api / 1 (t7) · zsh @mbp"},
+		{ID: "core/t8@2", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"},
+	}
+	if got := g.saved(); !reflect.DeepEqual(got, want) {
+		t.Errorf("the store holds %+v\n  want %+v", got, want)
+	}
+}
+
+func TestNoTopicForATerminalThatAnAgentStarted(t *testing.T) {
+	g := newRig(t)
+	job := tab("t9", 3, "api / 1")
+	job.Window = false
+	g.k.Listed("core", []herdr.Terminal{job})
+	g.k.Seen(job)
+	same(t, "asked", g.allDue(), nil)
+}
+
+func TestNoTopicForATerminalWithoutACreationTime(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 0, "api / 1"))
+	same(t, "asked", g.allDue(), nil)
+	if !strings.Contains(g.log(), "t7") {
+		t.Errorf("nothing was logged about the terminal that gets no topic: %q", g.log())
+	}
+}
+
+func TestNoTopicForATerminalOfAnotherMachine(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("vps/t3", 4, "api / 1"))
+	same(t, "asked", g.allDue(), nil)
+}
+
+func TestTopicsAreMadeInTheOrderOfTheirPlaces(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t9", 3, "web / 1"), tab("t8", 2, "api / 2"), tab("t7", 1, "api / 2"), tab("t6", 4, "api / 1")})
+	same(t, "asked", g.allDue(), []string{
+		"create api / 1 (t6) · zsh @mbp", "create api / 2 (t7) · zsh @mbp",
+		"create api / 2 (t8) · zsh @mbp", "create web / 1 (t9) · zsh @mbp",
+	})
+}
+
+func TestCreationsAreSpaced(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2"), tab("t9", 3, "api / 3")})
+	same(t, "at once", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if _, wait := g.k.step(context.Background()); wait != createEvery {
+		t.Errorf("the next creation is due in %s, want %s", wait, createEvery)
+	}
+	g.later(createEvery - time.Millisecond)
+	same(t, "a moment too early", g.settle(), nil)
+	g.later(time.Millisecond)
+	same(t, "after the pause", g.settle(), []string{"create api / 2 (t8) · zsh @mbp"})
+}
+
+func TestATopicIsRenamedWhenItsTerminalChanges(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	term.App, term.State, term.OwnFront = "claude-code", "blocked", false
+	g.k.Seen(term)
+	same(t, "asked", g.allDue(), []string{"rename 101 ⚠️ api / 1 (t7) · claude-code @mbp"})
+	if got := g.saved(); len(got) != 1 || got[0].Name != "⚠️ api / 1 (t7) · claude-code @mbp" {
+		t.Errorf("the store holds %+v, want the new name", got)
+	}
+	// Seen again with nothing new: there is nothing to do.
+	g.later(time.Hour)
+	g.k.Seen(term)
+	same(t, "asked again", g.allDue(), nil)
+}
+
+func TestRenamesOfOneTopicAreSpacedAndTheLastNameWins(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	term.App = "pi"
+	g.k.Seen(term)
+	g.allDue()
+	for _, state := range []string{"working", "blocked", "done"} {
+		term.State = state
+		g.k.Seen(term)
+		if state == "working" {
+			same(t, "the first change", g.settle(), []string{"rename 101 ⏳ api / 1 (t7) · pi @mbp"})
+		}
+		g.later(time.Second)
+	}
+	same(t, "within the pause", g.settle(), nil)
+	if _, wait := g.k.step(context.Background()); wait != renameEvery-3*time.Second {
+		t.Errorf("the next rename is due in %s, want %s", wait, renameEvery-3*time.Second)
+	}
+	g.later(renameEvery)
+	same(t, "after the pause", g.settle(), []string{"rename 101 ✅ api / 1 (t7) · pi @mbp"})
+}
+
+func TestATopicIsDeletedWhenItsTerminalEnded(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.k.Ended("core", "t7")
+	g.k.Ended("core", "t7") // herdr says "finished" and then "removed"
+	same(t, "asked", g.allDue(), []string{"delete 101"})
+	if got := g.saved(); len(got) != 0 {
+		t.Errorf("the store still holds %+v", got)
+	}
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("the ended terminal still has a topic")
+	}
+}
+
+func TestATopicIsDeletedWhenItsTerminalIsMissingFromAList(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 101, Name: "api / 1 (t7) · zsh @mbp"}, Topic{ID: "core/t8@2", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"})
+	g.k.Listed("core", []herdr.Terminal{tab("t8", 2, "api / 2")})
+	same(t, "asked", g.allDue(), []string{"delete 101"})
+	want := []Topic{{ID: "core/t8@2", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"}}
+	if got := g.saved(); !reflect.DeepEqual(got, want) {
+		t.Errorf("the store holds %+v\n  want %+v", got, want)
+	}
+}
+
+func TestNothingIsDeletedBeforeAListArrived(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 101, Name: "api / 1 (t7) · zsh @mbp"}, Topic{ID: "core/t8@2", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"})
+	same(t, "at the start", g.allDue(), nil)
+	g.k.Seen(tab("t9", 3, "api / 3"))
+	same(t, "after one terminal was seen", g.allDue(), []string{"create api / 3 (t9) · zsh @mbp"})
+	if got := g.saved(); len(got) != 3 {
+		t.Errorf("the store holds %+v, want the two from before and the new one", got)
+	}
+}
+
+func TestAListOfOneSourceEndsNothingOfAnother(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 101, Name: "x"}, Topic{ID: "corex/t7@1", Thread: 102, Name: "y"})
+	g.k.Listed("tui", nil)
+	same(t, "after an empty list of another source", g.allDue(), nil)
+	g.k.Listed("core", nil)
+	same(t, "after an empty list of its own source", g.allDue(), []string{"delete 101"})
+}
+
+func TestAnAddressGivenToAnotherTerminalGetsANewTopicAndTheOldOneGoes(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 555, Name: "api / 1 (t7) · zsh @mbp"})
+	g.k.Seen(tab("t7", 9, "web / 1")) // another terminal at t7, before any list
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("the new terminal at t7 has the topic of the one before")
+	}
+	same(t, "asked", g.allDue(), []string{"delete 555", "create web / 1 (t7) · zsh @mbp"})
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want the new topic 101", thread, ok)
+	}
+	want := []Topic{{ID: "core/t7@9", Thread: 101, Name: "web / 1 (t7) · zsh @mbp"}}
+	if got := g.saved(); !reflect.DeepEqual(got, want) {
+		t.Errorf("the store holds %+v\n  want %+v", got, want)
+	}
+}
+
+func TestARestartFindsItsTopicsInTheStore(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 555, Name: "api / 1 (t7) · zsh @mbp"})
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 555 {
+		t.Errorf("before a list: Thread = %d, %v, want 555", thread, ok)
+	}
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1")})
+	same(t, "asked", g.allDue(), nil)
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 555 {
+		t.Errorf("Thread = %d, %v, want 555", thread, ok)
+	}
+}
+
+func TestATopicFromTheStoreGetsTheNameItsTerminalHasNow(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 555, Name: "⏳ api / 1 (t7) · pi @mbp"})
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1")})
+	same(t, "asked", g.allDue(), []string{"rename 555 api / 1 (t7) · zsh @mbp"})
+}
+
+func TestTheThreadIsKeptUntilTelegramConfirmedTheDeletion(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.bot.fail = []error{errors.New("no route to host")}
+	g.k.Ended("core", "t7")
+	same(t, "asked", g.settle(), []string{"delete 101"})
+	if got := g.saved(); len(got) != 1 || got[0].Thread != 101 {
+		t.Errorf("the store holds %+v, want the thread kept", got)
+	}
+	if !strings.Contains(g.log(), "no route to host") {
+		t.Errorf("the failure was not logged: %q", g.log())
+	}
+	if _, wait := g.k.step(context.Background()); wait != retryFirst {
+		t.Errorf("tried again in %s, want %s", wait, retryFirst)
+	}
+	g.later(retryFirst)
+	same(t, "asked again", g.settle(), []string{"delete 101"})
+	if got := g.saved(); len(got) != 0 {
+		t.Errorf("the store still holds %+v", got)
+	}
+}
+
+func TestADeletionOfATopicThatIsGoneCountsAsDone(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.bot.fail = []error{fmt.Errorf("%w: gone", notify.ErrNoTopic)}
+	g.k.Ended("core", "t7")
+	same(t, "asked", g.allDue(), []string{"delete 101"})
+	if got := g.saved(); len(got) != 0 {
+		t.Errorf("the store still holds %+v", got)
+	}
+}
+
+func TestATopicDeletedByHandIsMadeAgain(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	g.bot.fail = []error{fmt.Errorf("%w: gone", notify.ErrNoTopic)}
+	term.State, term.App = "blocked", "pi"
+	g.k.Seen(term)
+	same(t, "asked", g.settle(), []string{"rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("the topic that is gone is still handed out")
+	}
+	if got := g.saved(); len(got) != 0 {
+		t.Errorf("the store still holds the topic that is gone: %+v", got)
+	}
+	same(t, "then", g.allDue(), []string{"create ⚠️ api / 1 (t7) · pi @mbp"})
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 102 {
+		t.Errorf("Thread = %d, %v, want the new topic 102", thread, ok)
+	}
+	if got := g.saved(); len(got) != 1 || got[0].Thread != 102 {
+		t.Errorf("the store holds %+v, want the new thread", got)
+	}
+}
+
+func TestACreationThatFailedIsTriedAgainLater(t *testing.T) {
+	g := newRig(t)
+	g.bot.fail = []error{errors.New("no route to host"), errors.New("no route to host")}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	same(t, "asked", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("a topic that was not made is known")
+	}
+	g.later(retryFirst - time.Millisecond)
+	same(t, "too early", g.settle(), nil)
+	g.later(time.Millisecond)
+	same(t, "the second try", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if _, wait := g.k.step(context.Background()); wait != 2*retryFirst {
+		t.Errorf("the third try is due in %s, want %s: the wait doubles", wait, 2*retryFirst)
+	}
+	g.later(2 * retryFirst)
+	same(t, "the third try", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want 101", thread, ok)
+	}
+}
+
+func TestTheWaitAfterFailuresHasALimitAndEndsWithASuccess(t *testing.T) {
+	g := newRig(t)
+	for range 12 {
+		g.bot.fail = append(g.bot.fail, errors.New("no route to host"))
+	}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	var longest time.Duration
+	for range 12 {
+		g.settle()
+		_, wait := g.k.step(context.Background())
+		longest = max(longest, wait)
+		g.later(wait)
+	}
+	if longest != retryMost {
+		t.Errorf("the longest wait was %s, want %s", longest, retryMost)
+	}
+	g.settle() // works now
+	g.bot.fail = []error{errors.New("no route to host")}
+	g.k.Ended("core", "t7")
+	g.settle()
+	if _, wait := g.k.step(context.Background()); wait != retryFirst {
+		t.Errorf("after a success the wait is %s, want %s again", wait, retryFirst)
+	}
+}
+
+func TestARefusalForSendingTooMuchIsWaitedOutAsLongAsItSays(t *testing.T) {
+	g := newRig(t)
+	g.bot.fail = []error{&notify.RateLimited{Method: "createForumTopic", After: 37 * time.Second}}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	same(t, "asked", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if _, wait := g.k.step(context.Background()); wait != 37*time.Second {
+		t.Errorf("tried again in %s, want the 37s Telegram asked for", wait)
+	}
+	g.later(37 * time.Second)
+	same(t, "asked again", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+}
+
+// refusal is a call Telegram refused for a reason of its own.
+func refusal(method string) error {
+	return &notify.Rejected{Method: method, Code: 400, Description: "Bad Request: SOMETHING_NEW"}
+}
+
+func TestARefusedDeletionDoesNotHoldTheOtherTopicsBack(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.bot.fail = []error{refusal("deleteForumTopic")}
+	g.k.Ended("core", "t7")
+	g.k.Seen(tab("t8", 2, "api / 2"))
+	g.later(createEvery)
+	same(t, "asked", g.settle(), []string{"delete 101", "create api / 2 (t8) · zsh @mbp"})
+	if !strings.Contains(g.log(), "SOMETHING_NEW") {
+		t.Errorf("the refusal was not logged: %q", g.log())
+	}
+	if _, wait := g.k.step(context.Background()); wait != retryMost {
+		t.Errorf("the deletion is tried again in %s, want %s", wait, retryMost)
+	}
+	g.later(retryMost)
+	same(t, "asked again", g.settle(), []string{"delete 101"})
+	if got := g.saved(); len(got) != 1 || got[0].ID != "core/t8@2" {
+		t.Errorf("the store holds %+v, want the topic of t8 alone", got)
+	}
+}
+
+func TestARefusedRenameDoesNotHoldTheOtherTopicsBack(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	g.bot.fail = []error{nil, refusal("editForumTopic")} // the creation works, the rename is refused
+	term.State, term.App = "blocked", "pi"
+	g.k.Seen(term)
+	g.k.Seen(tab("t8", 2, "api / 2"))
+	g.later(createEvery)
+	same(t, "asked", g.settle(), []string{"create api / 2 (t8) · zsh @mbp", "rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
+	if _, wait := g.k.step(context.Background()); wait != retryMost {
+		t.Errorf("the rename is tried again in %s, want %s", wait, retryMost)
+	}
+	g.later(retryMost)
+	same(t, "asked again", g.settle(), []string{"rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
+	// It worked, and the next change of the topic waits no longer than any other.
+	term.State = "done"
+	g.k.Seen(term)
+	g.later(renameEvery)
+	same(t, "the next change", g.settle(), []string{"rename 101 ✅ api / 1 (t7) · pi @mbp"})
+}
+
+func TestARefusedCreationHoldsEveryCallBack(t *testing.T) {
+	// Telegram has nothing against the name: it is the chat that takes no topics.
+	g := newRig(t)
+	g.bot.fail = []error{refusal("createForumTopic")}
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
+	same(t, "asked", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if _, wait := g.k.step(context.Background()); wait != retryFirst {
+		t.Errorf("tried again in %s, want %s", wait, retryFirst)
+	}
+}
+
+func TestATerminalThatIsNoTabAnyMoreBeforeItsTopicIsMadeGetsNone(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	term.Window = false
+	g.k.Seen(term)
+	same(t, "asked", g.allDue(), nil)
+	// A tab again: now it gets one.
+	term.Window = true
+	g.k.Seen(term)
+	same(t, "a tab again", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp"})
+}
+
+func TestATopicMadeForATerminalThatIsNoTabAnyMoreIsDeleted(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.bot.during = func(call string) {
+		if strings.HasPrefix(call, "create") {
+			gone := term
+			gone.Window = false
+			g.k.Seen(gone)
+		}
+	}
+	g.k.Seen(term)
+	same(t, "asked", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp", "delete 101"})
+}
+
+func TestACallCutShortByTheEndOfTheRunIsNoFailure(t *testing.T) {
+	g := newRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	g.bot.during = func(string) { cancel() }
+	g.bot.fail = []error{context.Canceled}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	if did, wait := g.k.step(ctx); did || wait != 0 {
+		t.Errorf("step = %v, %s, want nothing done and nothing due", did, wait)
+	}
+	if g.log() != "" {
+		t.Errorf("the end of the run was logged as a failure: %q", g.log())
+	}
+	g.bot.during = nil
+	g.bot.asked() // the call that was cut short
+	same(t, "the next run", g.settle(), []string{"create api / 1 (t7) · zsh @mbp"})
+}
+
+func TestATerminalThatEndsWhileItsTopicIsMadeLosesItRightAfter(t *testing.T) {
+	g := newRig(t)
+	g.bot.during = func(call string) {
+		if strings.HasPrefix(call, "create") {
+			g.k.Ended("core", "t7")
+		}
+	}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	same(t, "asked", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp", "delete 101"})
+	if got := g.saved(); len(got) != 0 {
+		t.Errorf("the store still holds %+v", got)
+	}
+}
+
+func TestATerminalThatEndedBeforeItsTopicWasMadeGetsNone(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
+	g.k.Ended("core", "t8")
+	same(t, "asked", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp"})
+}
+
+func TestATerminalSeenAgainAfterItEndedKeepsItsTopic(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	g.k.Ended("core", "t7")
+	g.k.Seen(term) // herdr started it again before the topic was deleted
+	same(t, "asked", g.allDue(), nil)
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want 101", thread, ok)
+	}
+}
+
+func TestATerminalThatIsNoTabAnyMoreKeepsItsTopic(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	term.Window, term.Where = false, "api / 9"
+	g.k.Seen(term)
+	same(t, "asked", g.allDue(), []string{"rename 101 api / 9 (t7) · zsh @mbp"})
+}
+
+func TestASaveThatFailsIsLoggedAndDoesNotStopTheKeeper(t *testing.T) {
+	g := newRig(t)
+	file := filepath.Join(t.TempDir(), "a-file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := g.store.Path
+	g.store.Path = filepath.Join(file, "topics.json") // its folder is a file
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	same(t, "asked", g.allDue(), []string{"create api / 1 (t7) · zsh @mbp"})
+	if !strings.Contains(g.log(), "not saved") {
+		t.Errorf("the failed save was not logged: %q", g.log())
+	}
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v: the keeper lost what it could not save", thread, ok)
+	}
+	// With the next change everything is saved, the earlier topic too.
+	g.store.Path = good
+	g.k.Seen(tab("t8", 2, "api / 2"))
+	g.allDue()
+	if got := g.saved(); len(got) != 2 {
+		t.Errorf("the store holds %+v, want both topics", got)
+	}
+}
+
+func TestThreadGivesTheTopicOfTheLiveTerminalAtAnAddress(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("a topic is known before it was made")
+	}
+	g.allDue()
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want 101", thread, ok)
+	}
+	if _, ok := g.k.Thread("core", "t8"); ok {
+		t.Error("an address nobody saw has a topic")
+	}
+	if _, ok := g.k.Thread("tui", "t7"); ok {
+		t.Error("the same address of another source has a topic")
+	}
+	g.k.Ended("core", "t7")
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Error("an ended terminal has a topic, though it is about to be deleted")
+	}
+}
+
+func TestRunDoesWhatIsDueUntilItsContextEnds(t *testing.T) {
+	g := newRig(t)
+	g.k.Now = nil // the real clock
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { g.k.Run(ctx); close(done) }()
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := g.k.Thread("core", "t7"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the topic was never made")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not end with its context")
+	}
+}
+
+func TestOpenSaysWhyAStateFileCannotBeUsed(t *testing.T) {
+	s := storeIn(t)
+	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Path, []byte("topics!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := Open(&fakeBot{}, s, "mbp", nil); err == nil || k != nil || !strings.Contains(err.Error(), s.Path) {
+		t.Errorf("Open = %v, %v, want an error that names the file", k, err)
+	}
+}
+
+func TestAKeeperWorksWithoutALog(t *testing.T) {
+	k, err := Open(&fakeBot{fail: []error{errors.New("no route to host")}}, storeIn(t), "mbp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Seen(tab("t7", 0, "api / 1"))
+	k.Seen(tab("t7", 1, "api / 1"))
+	k.step(context.Background()) // fails, and has nowhere to say so
+}
