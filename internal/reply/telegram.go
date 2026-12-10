@@ -3,8 +3,10 @@ package reply
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,40 +15,207 @@ import (
 
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/watch"
 )
 
-// Lookup finds the backend and current state of an agent by key.
-type Lookup func(key string) (herdr.Backend, herdr.Agent, bool)
-
-// Telegram receives messages from one chat through long polling. Only that
-// chat is listened to; messages from anywhere else are dropped unread.
-type Telegram struct {
-	Bot         *notify.Telegram
-	Lookup      Lookup
-	Agents      func() []herdr.Agent
-	ScreenLines int
-	Logf        func(format string, args ...any)
-
-	mu      sync.Mutex
-	targets map[int64]string // notification message id -> agent key
-	order   []int64
+// Watcher is what the reply side needs of the watcher: the agents as they
+// are now. *watch.Watcher is one.
+type Watcher interface {
+	// Agent returns an agent and its revision, see watch.Watcher.Agent.
+	Agent(key string) (herdr.Agent, uint64, bool)
+	Agents() []herdr.Agent
 }
 
-const keepTargets = 1000
+// Telegram receives messages from one chat through long polling. Only that
+// chat and the people allowed in it are listened to; anything else is
+// dropped unread.
+//
+// A reply acts only on agents of the machines the bot answers for, see
+// notify.Telegram.Answers. While an agent waits for an answer, one message
+// at most may answer it: the newest that showed what the agent asks, see
+// claim.
+type Telegram struct {
+	Bot         *notify.Telegram
+	Watcher     Watcher
+	Backends    map[string]herdr.Backend // by name
+	ScreenLines int
+	Logf        func(format string, args ...any)
+	// AllowedUsers lists the Telegram user ids that may answer. Empty means
+	// the chat is a private one: the only sender there is the person whose
+	// id is the chat id.
+	AllowedUsers []int64
 
-// Remember maps a delivered notification to its agent.
+	mu      sync.Mutex
+	targets map[int64]string // message id -> agent key
+	kept    map[int64]rich   // message id -> what its heading is changed with
+	order   []int64
+	live    map[string]view // agent key -> the message that may answer it
+	bg      sync.WaitGroup  // changes of messages that nobody waits for
+}
+
+// rich is a message in the rich layout, kept so that its heading can say
+// later what became of it.
+type rich struct {
+	sent  notify.Sent
+	about string // the agent, as the heading named it
+}
+
+// view is a message that showed what an agent asks.
+type view struct {
+	message int64         // the Telegram message
+	rev     uint64        // the agent's revision when it was made
+	prompt  notify.Prompt // the choices it showed, and the lines above them
+}
+
+// seen is an agent as the watcher knows it now.
+type seen struct {
+	backend herdr.Backend
+	agent   herdr.Agent
+	rev     uint64
+}
+
+// waits reports whether the agent waits for an answer.
+func (s seen) waits() bool { return s.agent.State == "blocked" }
+
+const (
+	keepTargets = 1000
+	actTimeout  = 15 * time.Second // for one hc call
+	sayTimeout  = 20 * time.Second // for one Bot API call
+	toastMax    = 190              // Telegram shows at most 200 characters in a toast
+)
+
+// errEarlier says a message does not show what its agent asks now.
+var errEarlier = errors.New("that message does not show what it asks now")
+
+// Remember maps a message to the agent it is about.
 func (t *Telegram) Remember(messageID int64, key string) {
+	t.remember(messageID, key, rich{})
+}
+
+// remember is Remember for a message the bot sent. One in the rich layout
+// is kept for as long as it is remembered.
+func (t *Telegram) remember(messageID int64, key string, r rich) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.targets == nil {
 		t.targets = map[int64]string{}
 	}
+	if t.kept == nil {
+		t.kept = map[int64]rich{}
+	}
 	t.targets[messageID] = key
+	if r.sent.Body != "" {
+		t.kept[messageID] = r
+	}
 	t.order = append(t.order, messageID)
 	for len(t.order) > keepTargets {
 		delete(t.targets, t.order[0])
+		delete(t.kept, t.order[0])
 		t.order = t.order[1:]
 	}
+}
+
+// What a message's heading says once it can answer nothing more.
+const (
+	markAnswered = "✓"
+	markGone     = "◽"
+	answeredHere = "answered from here"
+	goneNow      = "no longer asked"
+	// newerBelow heads a message that another message for the same prompt
+	// took the place of.
+	newerBelow = "see the newer message"
+	// notAnswered heads a message whose answer failed. It does not say that
+	// nothing was pressed: a press that failed may have arrived.
+	notAnswered = "not answered from here · reply /read"
+	// What a person is told when an answer failed: before a key was
+	// pressed, or by pressing it.
+	nothingPressed = "Nothing was pressed"
+	pressFailed    = "Couldn't press it"
+)
+
+// unpressed says what became of a press that choose reported an error for.
+// A choice the message never offered was not pressed. Every other error is
+// hc's about the press itself, and such a press may have arrived.
+func unpressed(err error) string {
+	if errors.Is(err, errEarlier) {
+		return nothingPressed
+	}
+	return pressFailed
+}
+
+// chose says which choice was pressed, for a heading.
+func chose(key, name string) string {
+	if key == "esc" {
+		return "you pressed Esc"
+	}
+	return "you chose " + name
+}
+
+// settle changes the heading of a message to say what became of it, and
+// reports whether it did. Only a message in the rich layout has a heading,
+// and it is changed once. It never touches which message may answer.
+func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what string) bool {
+	t.mu.Lock()
+	r, ok := t.kept[messageID]
+	delete(t.kept, messageID)
+	t.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	heading := notify.Heading(mark + " " + r.about + ": " + what)
+	if err := t.Bot.EditRich(ctx, messageID, heading, r.sent); err != nil {
+		t.logf("telegram replies: %v", err)
+		return false
+	}
+	return true
+}
+
+// Changed hears that an agent has another status than before, with the
+// revision that names it. The message that could answer what the agent
+// asked until then no longer can: it loses its buttons and says so.
+//
+// It removes only: nothing here can make a message answerable. It returns
+// at once; the message is changed in the background.
+func (t *Telegram) Changed(a herdr.Agent, rev uint64) {
+	key := a.Key()
+	t.mu.Lock()
+	v, ok := t.live[key]
+	if ok = ok && v.rev < rev; ok {
+		delete(t.live, key)
+	}
+	t.mu.Unlock()
+	if !ok {
+		return
+	}
+	t.bg.Go(func() {
+		// The calls end by their own timeouts.
+		t.retire(context.Background(), v.message, goneNow)
+	})
+}
+
+// retire shows in the chat that a message can answer nothing any more: its
+// buttons go, and its heading says why. It takes no right away; whoever
+// calls it has done that.
+func (t *Telegram) retire(ctx context.Context, messageID int64, why string) {
+	t.dropButtons(ctx, messageID)
+	t.settle(ctx, messageID, markGone, why)
+}
+
+// armed returns the message that can answer what the agent asks now, or 0.
+func (t *Telegram) armed(key string) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.live[key].message
+}
+
+// take is claim. It also reports whether the message was the one that could
+// answer: such a message has lost its buttons by then, whatever came of it.
+func (t *Telegram) take(ctx context.Context, messageID int64, s seen) (p notify.Prompt, was bool, err error) {
+	_, was = t.shows(messageID, s, false)
+	p, err = t.claim(ctx, messageID, s)
+	return p, was, err
 }
 
 func (t *Telegram) target(messageID int64) (string, bool) {
@@ -54,6 +223,118 @@ func (t *Telegram) target(messageID int64) (string, bool) {
 	defer t.mu.Unlock()
 	k, ok := t.targets[messageID]
 	return k, ok
+}
+
+// Delivered records a notification the bot sent, so an answer to it can be
+// matched to its agent. A notification about a prompt becomes the message
+// that may answer it.
+func (t *Telegram) Delivered(d watch.Delivery) {
+	if d.Notifier != notify.Notifier(t.Bot) || d.Sent.ID == "" {
+		return
+	}
+	id, err := strconv.ParseInt(d.Sent.ID, 10, 64)
+	if err != nil {
+		t.logf("telegram replies: message id %q is not a number, so that notification cannot be answered", d.Sent.ID)
+		return
+	}
+	key := d.Agent.Key()
+	t.remember(id, key, rich{sent: d.Sent, about: label(d.Agent)})
+	if d.Message.Event != "blocked" {
+		return
+	}
+	t.arm(key, view{message: id, rev: d.Rev, prompt: notify.ReadPrompt(d.Message.Screen)})
+	// Sending takes time, and the agent may have gone on meanwhile. Nothing
+	// will tell of that change again.
+	if a, now, ok := t.Watcher.Agent(key); ok && now > d.Rev {
+		t.Changed(a, now)
+	}
+}
+
+// arm makes a message the one that may answer what its agent asks. The
+// message of an earlier prompt that arrives late does not take over.
+func (t *Telegram) arm(key string, v view) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.live == nil {
+		t.live = map[string]view{}
+	}
+	if cur, ok := t.live[key]; ok && cur.rev > v.rev {
+		return
+	}
+	t.live[key] = v
+}
+
+// shows reports whether a message shows what the agent asks now, and what
+// it showed. With take, the message gives that up.
+//
+// A revision of 0 is no revision: it matches nothing, so a revision that got
+// lost on the way refuses every answer instead of allowing every one.
+func (t *Telegram) shows(messageID int64, s seen, take bool) (notify.Prompt, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := s.agent.Key()
+	v, ok := t.live[key]
+	if !ok || !s.waits() || s.rev == 0 || v.rev != s.rev || v.message != messageID || !t.Bot.Answers(s.agent.Address) {
+		return notify.Prompt{}, false
+	}
+	if take {
+		delete(t.live, key)
+	}
+	return v.prompt, true
+}
+
+// claim is the one gate for everything that presses a key or types while an
+// agent waits for an answer: a button, a typed number, /keys and /type.
+//
+// herdr says "blocked" for one prompt and for the next alike. So it passes
+// for one message only: the newest that showed what the agent asks, made at
+// the agent's current revision. And it passes once: the message gives up its
+// right here, before anything is pressed. A press can reach the agent even
+// when hc reports a failure, and after it the screen is no longer the one
+// the message showed.
+//
+// Last, the screen must still ask what the message showed, see stillAsks.
+// It returns errEarlier when the message does not show what the agent asks
+// now, and another error when that could not be found out.
+func (t *Telegram) claim(ctx context.Context, messageID int64, s seen) (notify.Prompt, error) {
+	p, ok := t.shows(messageID, s, true)
+	if !ok {
+		return p, errEarlier
+	}
+	t.dropButtons(ctx, messageID)
+	return p, t.stillAsks(ctx, s, p)
+}
+
+// stillAsks reads the agent's screen and reports whether it still asks what
+// a message showed: the same choices under the same lines. An agent can go
+// from one question to the next without telling herdr, and "1. Yes" reads
+// the same under both.
+//
+// The revision is checked again after the read: a screen read while the
+// agent moved on proves nothing. A message that showed no menu has nothing
+// to compare the screen with, and passes on its revision alone.
+func (t *Telegram) stillAsks(ctx context.Context, s seen, p notify.Prompt) error {
+	if len(p.Options) == 0 {
+		return nil
+	}
+	screen, err := t.read(ctx, s)
+	if err != nil {
+		return fmt.Errorf("couldn't check its screen (reply /read to try again): %w", err)
+	}
+	if now, ok := t.find(s.agent.Key()); !ok || now.rev != s.rev || !notify.ReadPrompt(screen).Same(p) {
+		return errEarlier
+	}
+	return nil
+}
+
+// find returns an agent as the watcher knows it now.
+func (t *Telegram) find(key string) (seen, bool) {
+	a, rev, ok := t.Watcher.Agent(key)
+	if !ok {
+		return seen{}, false
+	}
+	b, ok := t.Backends[a.Source]
+	return seen{backend: b, agent: a, rev: rev}, ok
 }
 
 type update struct {
@@ -66,7 +347,13 @@ type update struct {
 type callback struct {
 	ID      string   `json:"id"`
 	Data    string   `json:"data"`
+	From    *sender  `json:"from"`
 	Message *message `json:"message"`
+}
+
+// sender is the user or chat a message or tap comes from.
+type sender struct {
+	ID int64 `json:"id"`
 }
 
 type message struct {
@@ -74,6 +361,10 @@ type message struct {
 	Chat      struct {
 		ID int64 `json:"id"`
 	} `json:"chat"`
+	From *sender `json:"from"`
+	// SenderChat is set when a message is posted in the name of a chat (an
+	// anonymous group admin, a channel) rather than a person.
+	SenderChat     *sender  `json:"sender_chat"`
 	Text           string   `json:"text"`
 	ReplyToMessage *message `json:"reply_to_message"`
 }
@@ -84,51 +375,140 @@ func (t *Telegram) logf(format string, args ...any) {
 	}
 }
 
+// dropBacklog forgets every pending update and returns the offset after the
+// last one. When it cannot, it returns the offset it was given and the error.
+func (t *Telegram) dropBacklog(ctx context.Context, offset int64) (int64, error) {
+	var pending []update
+	if err := t.Bot.Call(ctx, "getUpdates", map[string]any{"offset": -1, "timeout": 0}, &pending); err != nil {
+		return offset, err
+	}
+	if len(pending) > 0 {
+		return pending[len(pending)-1].UpdateID + 1, nil
+	}
+	return offset, nil
+}
+
+// poll waits for updates from offset on.
+func (t *Telegram) poll(ctx context.Context, offset int64) ([]update, error) {
+	var ups []update
+	pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
+	defer cancel()
+	params := map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}
+	return ups, t.Bot.Call(pctx, "getUpdates", params, &ups)
+}
+
+// pause waits for d and reports whether ctx is still alive.
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// longer returns the next wait after one that was not enough.
+func longer(backoff time.Duration) time.Duration {
+	if backoff < time.Minute {
+		return backoff * 2
+	}
+	return backoff
+}
+
+// skipEarlier drops what was sent while herdr-push was not running: an old
+// reply must not reach an agent that has moved on. It does not give up,
+// because reading on without it would replay all of that. It reports false
+// when ctx ended first.
+func (t *Telegram) skipEarlier(ctx context.Context) (int64, bool) {
+	for backoff := time.Second; ; backoff = longer(backoff) {
+		offset, err := t.dropBacklog(ctx, 0)
+		if err == nil {
+			return offset, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		t.logf("telegram replies: could not skip earlier messages: %v; retrying in %s", err, backoff)
+		if !pause(ctx, backoff) {
+			return 0, false
+		}
+	}
+}
+
+// afterError logs a failed poll and returns the offset to ask from next.
+func (t *Telegram) afterError(ctx context.Context, err error, offset int64, backoff time.Duration) int64 {
+	if !errors.Is(err, notify.ErrUnreadable) {
+		t.logf("telegram replies: %v; retrying in %s", err, backoff)
+		return offset
+	}
+	// Asking again would return the same batch and stop replies for good.
+	// Dropping it loses at most some answers.
+	next, derr := t.dropBacklog(ctx, offset)
+	if derr != nil {
+		t.logf("telegram replies: %v; could not drop the pending messages either: %v; retrying in %s", err, derr, backoff)
+		return offset
+	}
+	t.logf("telegram replies: %v; dropped the pending messages", err)
+	return next
+}
+
 // Run polls for messages until ctx ends.
 func (t *Telegram) Run(ctx context.Context) {
-	var offset int64
-	// Skip whatever was sent while herdr-push was not running: an old reply
-	// must not reach an agent that has moved on.
-	var pending []update
-	if err := t.Bot.Call(ctx, "getUpdates", map[string]any{"offset": -1, "timeout": 0}, &pending); err == nil && len(pending) > 0 {
-		offset = pending[len(pending)-1].UpdateID + 1
-	}
+	offset, ok := t.skipEarlier(ctx)
 	backoff := time.Second
-	for ctx.Err() == nil {
-		var ups []update
-		pctx, cancel := context.WithTimeout(ctx, 70*time.Second)
-		err := t.Bot.Call(pctx, "getUpdates", map[string]any{"offset": offset, "timeout": 50, "allowed_updates": []string{"message", "callback_query"}}, &ups)
-		cancel()
+	for ok && ctx.Err() == nil {
+		ups, err := t.poll(ctx, offset)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			t.logf("telegram replies: %v; retrying in %s", err, backoff)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			if backoff < time.Minute {
-				backoff *= 2
-			}
+			offset = t.afterError(ctx, err, offset, backoff)
+			ok = pause(ctx, backoff)
+			backoff = longer(backoff)
 			continue
 		}
 		backoff = time.Second
 		for _, u := range ups {
 			offset = u.UpdateID + 1
-			if u.Message != nil && strconv.FormatInt(u.Message.Chat.ID, 10) == t.Bot.ChatID {
-				t.handle(ctx, u.Message)
-			}
-			if c := u.CallbackQuery; c != nil && c.Message != nil && strconv.FormatInt(c.Message.Chat.ID, 10) == t.Bot.ChatID {
-				t.tap(ctx, c)
-			}
+			t.dispatch(ctx, u)
 		}
 	}
 }
 
+// allowed reports whether a message or tap in chat, from a sender, may act.
+//
+// The chat id says where something was posted, not who wrote it, so the
+// sender is checked too. With AllowedUsers the sender must be listed. Without,
+// the chat must be a private one, where the sender's id is the chat's id.
+// What is posted in the name of a chat has no person behind it to check.
+func (t *Telegram) allowed(chat int64, from, senderChat *sender) bool {
+	if strconv.FormatInt(chat, 10) != t.Bot.ChatID || from == nil || senderChat != nil {
+		return false
+	}
+	if len(t.AllowedUsers) == 0 {
+		return from.ID == chat
+	}
+	for _, id := range t.AllowedUsers {
+		if id == from.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatch hands one update to its handler when its sender may act.
+// Everything else is dropped unread.
+func (t *Telegram) dispatch(ctx context.Context, u update) {
+	if m := u.Message; m != nil && t.allowed(m.Chat.ID, m.From, m.SenderChat) {
+		t.handle(ctx, m)
+	}
+	if c := u.CallbackQuery; c != nil && c.Message != nil && t.allowed(c.Message.Chat.ID, c.From, nil) {
+		t.tap(ctx, c)
+	}
+}
+
 func (t *Telegram) say(ctx context.Context, replyTo int64, text string) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	if _, err := t.Bot.SendText(ctx, text, replyTo); err != nil {
 		t.logf("telegram replies: %v", err)
@@ -136,25 +516,36 @@ func (t *Telegram) say(ctx context.Context, replyTo int64, text string) {
 }
 
 const help = `<b>herdr-push</b>
-Reply to a notification to type into that agent and press Enter.
+Reply to a notification to send that agent a message.
+When it asks something: tap a choice, or reply with its number.
 In a reply:
+/type your text — type text into what it asks, and press Enter
 /keys esc · /keys down enter · /keys ctrl+c — press keys
 /read — show its screen now
 Anywhere:
-/agents — list agents and their state`
+/agents — list agents and their state
+Only the newest message that shows what an agent asks can answer it, once. /read gives a new one.`
+
+const (
+	notATyping = "It waits for an answer, so your text was not typed into it. Tap a choice or reply with its number. To type into what it asks, reply /type your text."
+	screensOff = "Screens are not sent (screen_lines = 0)."
+)
 
 // answerTap closes the spinner on the tapped button, with a short toast.
 func (t *Telegram) answerTap(ctx context.Context, c *callback, text string) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
+	if r := []rune(text); len(r) > toastMax {
+		text = string(r[:toastMax]) + "…"
+	}
 	if err := t.Bot.Call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": c.ID, "text": text}, nil); err != nil {
 		t.logf("telegram replies: %v", err)
 	}
 }
 
-// dropButtons removes a notification's buttons once it has been answered.
+// dropButtons removes a message's buttons once it can answer nothing more.
 func (t *Telegram) dropButtons(ctx context.Context, messageID int64) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	params := map[string]any{"chat_id": t.Bot.ChatID, "message_id": messageID, "reply_markup": map[string]any{"inline_keyboard": [][]any{}}}
 	if err := t.Bot.Call(ctx, "editMessageReplyMarkup", params, nil); err != nil {
@@ -162,7 +553,177 @@ func (t *Telegram) dropButtons(ctx context.Context, messageID int64) {
 	}
 }
 
-// tap acts on a button press from the configured chat.
+// read returns the agent's screen, tall enough to show a prompt.
+func (t *Telegram) read(ctx context.Context, s seen) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	lines := notify.PromptLines(t.ScreenLines)
+	screen, err := s.backend.Read(ctx, s.agent.Address, lines)
+	if err != nil {
+		return "", err
+	}
+	return notify.PromptScreen(s.agent.App, screen, lines), nil
+}
+
+// whole returns the agent's screen for a message about it: all of it when
+// the bot lays its messages out for reading, else as read does.
+func (t *Telegram) whole(ctx context.Context, s seen) (string, error) {
+	lines := notify.PromptLines(t.ScreenLines)
+	if t.Bot.Full() {
+		lines = max(lines, notify.FullLines)
+	}
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	return s.backend.Read(ctx, s.agent.Address, lines)
+}
+
+// about returns a message about an agent that asks nothing of the person.
+func about(a herdr.Agent, screen string) notify.Message {
+	return notify.Message{
+		Event: "look", Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
+		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Screen: screen,
+	}
+}
+
+const changedMeanwhile = "It changed while this was read. Reply /read again to answer it."
+
+// show sends an agent's screen as it is now. While the agent waits for an
+// answer, the message becomes the one that may answer: it shows the prompt
+// with its choices as buttons and takes over from any earlier message.
+//
+// The revision is taken before the screen is read and checked after: a
+// screen read while the agent moved on must not be tied to what it asks now.
+// What the message's choices are read from is what a notification's are:
+// the end of the screen, as tall as stillAsks reads it.
+func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
+	if t.ScreenLines <= 0 {
+		t.showUnseen(ctx, replyTo, s)
+		return
+	}
+	full, err := t.whole(ctx, s)
+	if err != nil {
+		t.say(ctx, replyTo, "Couldn't read it: "+html.EscapeString(err.Error()))
+		return
+	}
+	a := s.agent
+	screen := notify.PromptScreen(a.App, full, notify.PromptLines(t.ScreenLines))
+	now, ok := t.find(a.Key())
+	arms := s.waits() && t.Bot.Answers(a.Address)
+	switch {
+	case !s.waits() && screen == "":
+		t.say(ctx, replyTo, look(screen, t.ScreenLines))
+		return
+	case arms && (!ok || now.rev != s.rev):
+		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+changedMeanwhile)
+		return
+	}
+	m := about(a, screen)
+	if s.waits() {
+		m.Event = "blocked"
+	}
+	if t.Bot.Full() {
+		m.Full = full
+	}
+	id, sent, ok := t.post(ctx, replyTo, m)
+	if !ok {
+		return
+	}
+	t.remember(id, a.Key(), rich{sent: sent, about: label(a)})
+	if !arms {
+		return
+	}
+	older := t.armed(a.Key())
+	t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt(screen)})
+	// The message that could answer until now cannot any more, and must
+	// not look as if it could.
+	if older != 0 && older != id && t.armed(a.Key()) == id {
+		t.retire(ctx, older, newerBelow)
+	}
+}
+
+// post sends a message about an agent and returns its id.
+func (t *Telegram) post(ctx context.Context, replyTo int64, m notify.Message) (int64, notify.Sent, bool) {
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	sent, err := t.Bot.Post(ctx, m, replyTo)
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		return 0, sent, false
+	}
+	id, err := strconv.ParseInt(sent.ID, 10, 64)
+	if err != nil {
+		t.logf("telegram replies: message id %q is not a number, so that message cannot be answered", sent.ID)
+		return 0, sent, false
+	}
+	return id, sent, true
+}
+
+// showUnseen is show with screens off (screen_lines = 0). It reads nothing
+// and says so. A prompt still gets a message that can answer: without one,
+// it could not be reached again after a reconnect.
+func (t *Telegram) showUnseen(ctx context.Context, replyTo int64, s seen) {
+	a := s.agent
+	now, ok := t.find(a.Key())
+	switch {
+	case !s.waits():
+		t.say(ctx, replyTo, screensOff)
+		return
+	case !t.Bot.Answers(a.Address):
+		t.say(ctx, replyTo, screensOff+"\n"+html.EscapeString(notify.RepliesOff(a.Address)))
+		return
+	case !ok || now.rev != s.rev:
+		t.say(ctx, replyTo, screensOff+"\n"+changedMeanwhile)
+		return
+	}
+	m := about(a, "")
+	m.Event = "blocked"
+	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	id, err := t.Bot.SendWithButtons(sctx, t.Bot.Text(m, true)+"\n"+screensOff, replyTo, notify.Buttons(m))
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		return
+	}
+	t.Remember(id, a.Key())
+	t.arm(a.Key(), view{message: id, rev: s.rev, prompt: notify.ReadPrompt("")})
+}
+
+// look renders a screen without a message of its own: an empty one, or one
+// that changed while it was read.
+func look(screen string, lines int) string {
+	switch {
+	case lines <= 0:
+		return screensOff
+	case strings.TrimSpace(screen) == "":
+		return "Its screen is empty."
+	}
+	return "<pre>" + html.EscapeString(tail(screen, 3500)) + "</pre>"
+}
+
+// again shows what an agent asks now, after a message that no longer does.
+func (t *Telegram) again(ctx context.Context, replyTo int64, key string) {
+	if s, ok := t.find(key); ok {
+		t.show(ctx, replyTo, s)
+	}
+}
+
+// choose presses the key of a choice, or Esc, for a message that passed
+// claim and showed p. It returns what was pressed, by its label.
+func (t *Telegram) choose(ctx context.Context, s seen, p notify.Prompt, key string) (string, error) {
+	name := key
+	if key != "esc" {
+		i := slices.IndexFunc(p.Options, func(o notify.Option) bool { return o.Key == key })
+		if i < 0 {
+			return "", errEarlier // the message never offered that
+		}
+		name = p.Options[i].Label
+	}
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	return name, s.backend.Keys(ctx, s.agent.Address, []string{key})
+}
+
+// tap acts on a button press from someone allowed.
 func (t *Telegram) tap(ctx context.Context, c *callback) {
 	note := c.Message.MessageID
 	key, ok := t.target(note)
@@ -170,45 +731,73 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		t.answerTap(ctx, c, "I don't know which agent this was about any more.")
 		return
 	}
-	b, a, ok := t.Lookup(key)
+	s, ok := t.find(key)
 	if !ok {
 		t.answerTap(ctx, c, "That agent is gone.")
 		t.dropButtons(ctx, note)
 		return
 	}
-	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 	switch {
 	case c.Data == "read":
 		t.answerTap(ctx, c, "")
-		t.handle(ctx, &message{MessageID: note, Text: "/read", ReplyToMessage: &message{MessageID: note}})
+		t.show(ctx, note, s)
+	case !t.Bot.Answers(s.agent.Address):
+		t.answerTap(ctx, c, notify.RepliesOff(s.agent.Address))
 	case strings.HasPrefix(c.Data, "key:"):
-		k := strings.TrimPrefix(c.Data, "key:")
-		if k != "esc" && (len(k) != 1 || k[0] < '1' || k[0] > '9') {
-			t.answerTap(ctx, c, "Unknown button.")
-			return
-		}
-		// A choice only means something while the agent still asks. Pressed
-		// later, the digit would land in whatever it shows now.
-		if a.State != "blocked" {
-			t.answerTap(ctx, c, "It isn't waiting for an answer any more.")
-			t.dropButtons(ctx, note)
-			return
-		}
-		if err := b.Keys(actx, a.Address, []string{k}); err != nil {
-			t.answerTap(ctx, c, "Couldn't press it: "+err.Error())
-			return
-		}
-		t.answerTap(ctx, c, "Pressed "+k)
-		t.dropButtons(ctx, note)
-		t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(k)+" in "+html.EscapeString(label(a)))
-		t.logf("telegram: button %s -> %s", k, a.Key())
+		t.tapKey(ctx, c, s, strings.TrimPrefix(c.Data, "key:"))
 	default:
 		t.answerTap(ctx, c, "Unknown button.")
 	}
 }
 
-// handle acts on one message from the configured chat.
+// tapKey acts on a choice or Esc button.
+func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
+	note := c.Message.MessageID
+	if k != "esc" && (len(k) != 1 || k[0] < '1' || k[0] > '9') {
+		t.answerTap(ctx, c, "Unknown button.")
+		return
+	}
+	// A choice only means something while the agent still asks. Pressed
+	// later, the digit would land in whatever it shows now.
+	if !s.waits() {
+		t.answerTap(ctx, c, "It isn't waiting for an answer any more.")
+		t.dropButtons(ctx, note)
+		return
+	}
+	name, what := "", nothingPressed
+	p, err := t.claim(ctx, note, s)
+	if err == nil {
+		if name, err = t.choose(ctx, s, p, k); err != nil {
+			what = unpressed(err)
+		}
+	}
+	switch {
+	case errors.Is(err, errEarlier):
+		t.answerTap(ctx, c, "That is not what it asks now. See the new message.")
+		t.retire(ctx, note, goneNow)
+		t.again(ctx, note, s.agent.Key())
+	case err != nil:
+		t.answerTap(ctx, c, what+": "+err.Error())
+		t.settle(ctx, note, markGone, notAnswered)
+	default:
+		t.answerTap(ctx, c, "Pressed "+k)
+		// The message that asked says what was chosen. One that cannot,
+		// a plain one, is answered by a message as before.
+		if !t.settle(ctx, note, markAnswered, chose(k, name)) {
+			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
+		}
+		t.logf("telegram: button %s -> %s", k, s.agent.Key())
+	}
+}
+
+// answer is one reply to a message about an agent.
+type answer struct {
+	id   int64 // the person's message, which the bot answers
+	note int64 // the message it replies to
+	s    seen
+}
+
+// handle acts on one message from someone allowed.
 func (t *Telegram) handle(ctx context.Context, m *message) {
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
@@ -233,48 +822,149 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 		t.say(ctx, m.MessageID, "I don't know which agent that message was about (it may be older than this herdr-push run). Reply to a newer notification.")
 		return
 	}
-	b, a, ok := t.Lookup(key)
+	s, ok := t.find(key)
 	if !ok {
 		t.say(ctx, m.MessageID, "That agent is gone.")
 		return
 	}
-	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	r := answer{id: m.MessageID, note: m.ReplyToMessage.MessageID, s: s}
+	// Looking is allowed for every agent a notification came from. Acting
+	// is not: a reply acts only on the machines that are listed.
+	if cmd != "/read" && !t.Bot.Answers(s.agent.Address) {
+		t.say(ctx, r.id, html.EscapeString(notify.RepliesOff(s.agent.Address)))
+		return
+	}
 	switch cmd {
 	case "/read":
-		screen, err := b.Read(actx, a.Address, max(t.ScreenLines, 20))
-		if err != nil {
-			t.say(ctx, m.MessageID, "Couldn't read it: "+html.EscapeString(err.Error()))
-			return
-		}
-		t.say(ctx, m.MessageID, "<pre>"+html.EscapeString(tail(screen, 3500))+"</pre>")
+		t.show(ctx, r.id, s)
 	case "/keys":
-		keys := strings.Fields(arg)
-		if len(keys) == 0 {
-			t.say(ctx, m.MessageID, "Name the keys, e.g. /keys esc or /keys down enter")
-			return
-		}
-		if err := b.Keys(actx, a.Address, keys); err != nil {
-			t.say(ctx, m.MessageID, "Couldn't press them: "+html.EscapeString(err.Error()))
-			return
-		}
-		t.say(ctx, m.MessageID, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(label(a)))
-		t.logf("telegram: keys %s -> %s", strings.Join(keys, " "), a.Key())
+		t.keys(ctx, r, strings.Fields(arg))
+	case "/type":
+		t.typed(ctx, r, strings.TrimSpace(arg))
 	default:
-		if err := b.Send(actx, a.Address, text, a.State == "blocked"); err != nil {
-			t.say(ctx, m.MessageID, "Couldn't send it: "+html.EscapeString(err.Error()))
-			return
-		}
-		t.say(ctx, m.MessageID, "📨 Sent to "+html.EscapeString(label(a)))
-		t.logf("telegram: sent %d characters -> %s", len(text), a.Key())
+		t.plain(ctx, r, text)
 	}
 }
 
-func label(a herdr.Agent) string {
-	if a.Where != "" {
-		return a.Where + " · " + a.Name()
+// refused tells the person why a reply did nothing, when err says it did
+// not pass claim, and reports whether it told. For a message that does not
+// show what the agent asks now, it also shows what the agent does ask.
+func (t *Telegram) refused(ctx context.Context, r answer, was bool, err error, what string) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, errEarlier):
+		t.say(ctx, r.id, what+": the message you replied to does not show what it asks now. This is its screen:")
+		if was {
+			t.settle(ctx, r.note, markGone, goneNow)
+		}
+		t.again(ctx, r.id, r.s.agent.Key())
+	default:
+		t.say(ctx, r.id, what+": "+html.EscapeString(err.Error()))
+		if was {
+			t.settle(ctx, r.note, markGone, notAnswered)
+		}
 	}
-	return a.Address + " · " + a.Name()
+	return true
+}
+
+// keys presses the keys of a /keys reply.
+func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
+	if len(keys) == 0 {
+		t.say(ctx, r.id, "Name the keys, e.g. /keys esc or /keys down enter")
+		return
+	}
+	if r.s.waits() {
+		if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, nothingPressed) {
+			return
+		}
+	}
+	actx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	if err := r.s.backend.Keys(actx, r.s.agent.Address, keys); err != nil {
+		t.say(ctx, r.id, "Couldn't press them: "+html.EscapeString(err.Error()))
+		if r.s.waits() {
+			t.settle(ctx, r.note, markGone, notAnswered)
+		}
+		return
+	}
+	if r.s.waits() {
+		t.settle(ctx, r.note, markAnswered, answeredHere)
+	}
+	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(label(r.s.agent)))
+	t.logf("telegram: keys %s -> %s", strings.Join(keys, " "), r.s.agent.Key())
+}
+
+// typed types the text of a /type reply and presses Enter. Into an agent
+// that waits for an answer this is forced, so it goes through claim.
+func (t *Telegram) typed(ctx context.Context, r answer, text string) {
+	if text == "" {
+		t.say(ctx, r.id, "Say what to type, e.g. /type use the staging database")
+		return
+	}
+	if !r.s.waits() {
+		t.send(ctx, r, text, false)
+		return
+	}
+	if _, was, err := t.take(ctx, r.note, r.s); t.refused(ctx, r, was, err, "Nothing was typed") {
+		return
+	}
+	if t.send(ctx, r, text, true) {
+		t.settle(ctx, r.note, markAnswered, answeredHere)
+		return
+	}
+	t.settle(ctx, r.note, markGone, notAnswered)
+}
+
+// plain handles a reply that is no command. An agent that does not wait
+// takes it as its next message. One that waits takes only the number of a
+// choice its message showed: other text is not typed into a prompt unasked.
+func (t *Telegram) plain(ctx context.Context, r answer, text string) {
+	if !r.s.waits() {
+		t.send(ctx, r, text, false)
+		return
+	}
+	p, ok := t.shows(r.note, r.s, false)
+	if !ok {
+		t.refused(ctx, r, false, errEarlier, "Nothing was typed")
+		return
+	}
+	if !slices.ContainsFunc(p.Options, func(o notify.Option) bool { return o.Key == text }) {
+		t.say(ctx, r.id, notATyping)
+		return
+	}
+	name, what := "", nothingPressed
+	_, err := t.claim(ctx, r.note, r.s)
+	if err == nil {
+		if name, err = t.choose(ctx, r.s, p, text); err != nil {
+			what = unpressed(err)
+		}
+	}
+	if t.refused(ctx, r, true, err, what) {
+		return
+	}
+	t.settle(ctx, r.note, markAnswered, chose(text, name))
+	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(r.s.agent)))
+	t.logf("telegram: choice %s -> %s", text, r.s.agent.Key())
+}
+
+// send types text into the agent and presses Enter, and reports whether hc
+// took it. force types even into a program that waits for an answer; without
+// it hc refuses that.
+func (t *Telegram) send(ctx context.Context, r answer, text string, force bool) bool {
+	actx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	if err := r.s.backend.Send(actx, r.s.agent.Address, text, force); err != nil {
+		t.say(ctx, r.id, "Couldn't send it: "+html.EscapeString(err.Error()))
+		return false
+	}
+	t.say(ctx, r.id, "📨 Sent to "+html.EscapeString(label(r.s.agent)))
+	t.logf("telegram: sent %d characters -> %s", len(text), r.s.agent.Key())
+	return true
+}
+
+func label(a herdr.Agent) string {
+	return notify.Place(a.Where, a.Address) + " · " + a.Name()
 }
 
 func tail(s string, n int) string {
@@ -289,7 +979,7 @@ func tail(s string, n int) string {
 }
 
 func (t *Telegram) list() string {
-	agents := t.Agents()
+	agents := t.Watcher.Agents()
 	if len(agents) == 0 {
 		return "No agents with a status right now."
 	}
@@ -304,7 +994,7 @@ func (t *Telegram) list() string {
 	icon := map[string]string{"blocked": "⚠️", "error": "❌", "working": "⏳", "done": "✅", "idle": "💤"}
 	var b strings.Builder
 	for _, a := range agents {
-		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), a.State)
+		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), html.EscapeString(a.State))
 		if a.Title != "" {
 			b.WriteString(": " + html.EscapeString(a.Title))
 		}

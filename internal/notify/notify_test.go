@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,8 +39,15 @@ var blocked = Message{
 }
 
 func TestHeadline(t *testing.T) {
-	if got := blocked.Headline(); got != "⚠️ api / 1 · claude-code needs permission" {
+	if got := blocked.Headline(); got != "⚠️ api / 1 (t7) · claude-code needs permission" {
 		t.Errorf("blocked = %q", got)
+	}
+	// Two machines can carry the same space and tab label. The address is what
+	// tells a prompt on a server from the same-named one on this computer.
+	remote := blocked
+	remote.Address = "vps/t3"
+	if got := remote.Headline(); got != "⚠️ api / 1 (vps/t3) · claude-code needs permission" {
+		t.Errorf("remote blocked = %q", got)
 	}
 	done := Message{Event: "done", Address: "t7"}
 	if got := done.Headline(); got != "✅ t7 · agent is done" {
@@ -52,7 +60,7 @@ func TestHeadline(t *testing.T) {
 
 func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":99}}`)
-	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, ReplyHint: true}
+	tg := &Telegram{Token: "T0K", ChatID: "123", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	sent, err := tg.Send(context.Background(), blocked)
 	if err != nil || sent.ID != "99" {
 		t.Fatalf("Send = %+v, %v", sent, err)
@@ -67,7 +75,7 @@ func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 	if body["chat_id"] != "123" || body["parse_mode"] != "HTML" {
 		t.Errorf("body = %v", body)
 	}
-	for _, want := range []string{"Fix &lt;tests&gt;", "<pre>Allow?\n1. Yes\n2. No</pre>", "Reply to answer"} {
+	for _, want := range []string{"Fix &lt;tests&gt;", "<pre>Allow?\n1. Yes\n2. No</pre>", "reply with its number", "/type"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("text %q lacks %q", text, want)
 		}
@@ -76,7 +84,7 @@ func TestTelegramEscapesHTMLAndReturnsTheMessageID(t *testing.T) {
 
 func TestTelegramReportsAPIErrors(t *testing.T) {
 	s, _ := server(t, `{"ok":false,"description":"Bad Request: chat not found"}`)
-	_, err := (&Telegram{Token: "x", ChatID: "1", API: s.URL}).Send(context.Background(), blocked)
+	_, err := (&Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true}).Send(context.Background(), blocked)
 	if err == nil || !strings.Contains(err.Error(), "chat not found") {
 		t.Fatalf("err = %v", err)
 	}
@@ -218,7 +226,7 @@ func TestOptionsReadsTheLastNumberedList(t *testing.T) {
 	if strings.Join(labels, "|") != want {
 		t.Errorf("Options = %v", labels)
 	}
-	if got := Options("1. one\n3. three"); len(got) != 1 {
+	if got := Options("❯ 1. one\n  3. three"); len(got) != 1 {
 		t.Errorf("a gap in the numbering must end the list: %v", got)
 	}
 	if got := Options("no menu here"); len(got) != 0 {
@@ -228,7 +236,7 @@ func TestOptionsReadsTheLastNumberedList(t *testing.T) {
 
 func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
-	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, ReplyHint: true}
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
 	m := blocked
 	m.Screen = "Allow?\n❯ 1. Yes\n  2. No"
 	if _, err := tg.Send(context.Background(), m); err != nil {
@@ -257,5 +265,239 @@ func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	_, _ = tg.Send(context.Background(), m)
 	if strings.Contains(string((*got)[2].body), "inline_keyboard") {
 		t.Error("buttons without replies on")
+	}
+}
+
+// A response over the size cap used to be cut and then parsed, which fails
+// the same way on every retry. It is its own kind of error, so a caller can
+// tell "I cannot read this" from "the request failed".
+func TestAResponseOverTheCapIsUnreadableNotCutShort(t *testing.T) {
+	old := TelegramMaxResponse
+	TelegramMaxResponse = 64
+	big := `{"ok":true,"result":[{"update_id":1,"message":{"text":"` + strings.Repeat("x", 200) + `"}}]}`
+	s, _ := server(t, big)
+	err := (&Telegram{Token: "x", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	TelegramMaxResponse = old
+	if !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("a response over the cap = %v, want ErrUnreadable", err)
+	}
+}
+
+func TestOnlyAnAnswerThatCannotBeParsedIsUnreadable(t *testing.T) {
+	s, _ := server(t, "<html>gateway error page</html>")
+	err := (&Telegram{Token: "x", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if !errors.Is(err, ErrUnreadable) {
+		t.Fatalf("a body that is not JSON = %v, want ErrUnreadable", err)
+	}
+	// A refused request is a failure, not an unreadable answer: the caller
+	// must ask again rather than drop what is pending.
+	s2, _ := server(t, `{"ok":false,"description":"Conflict: terminated by other getUpdates request"}`)
+	err = (&Telegram{Token: "x", API: s2.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if err == nil || errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), "Conflict") {
+		t.Fatalf("an API error = %v, want a plain error naming the conflict", err)
+	}
+}
+
+// keyboard returns the buttons of the n-th captured sendMessage.
+func keyboard(t *testing.T, got *[]captured, n int) [][]Button {
+	t.Helper()
+	var b struct {
+		ReplyMarkup struct {
+			Keyboard [][]Button `json:"inline_keyboard"`
+		} `json:"reply_markup"`
+	}
+	if err := json.Unmarshal((*got)[n].body, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b.ReplyMarkup.Keyboard
+}
+
+// A button that presses 1 or 2 without saying what 1 or 2 means is a blind
+// answer to a prompt. A choice gets a button only when it was read.
+func TestThereIsNoButtonForAChoiceThatWasNotRead(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
+	m := blocked
+	m.Screen = "Do you want to make this edit to main.go?"
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	kb := keyboard(t, got, 0)
+	if len(kb) != 1 || len(kb[0]) != 2 || kb[0][0].Data != "key:esc" || kb[0][1].Data != "read" {
+		t.Errorf("keyboard = %+v, want only Esc and Read", kb)
+	}
+	// With no screen in the message there is nothing a Read button adds to.
+	m.Screen = ""
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	kb = keyboard(t, got, 1)
+	if len(kb) != 1 || len(kb[0]) != 1 || kb[0][0].Data != "key:esc" {
+		t.Errorf("keyboard without a screen = %+v, want only Esc", kb)
+	}
+}
+
+func TestTheHintSaysHowToAnswerWhatTheAgentDoes(t *testing.T) {
+	tg := &Telegram{}
+	done := blocked
+	done.Event = "done"
+	if got := tg.Text(done, true); !strings.Contains(got, "Reply to send it a message") || strings.Contains(got, "/type") {
+		t.Errorf("a done message's hint: %q", got)
+	}
+	if got := tg.Text(blocked, false); strings.Contains(got, "<i>") {
+		t.Errorf("a hint without replies on: %q", got)
+	}
+}
+
+// A prompt with its choices is often taller than the few lines a person
+// wants of a finished turn. Reading stays off when it is off.
+func TestPromptLines(t *testing.T) {
+	for configured, want := range map[int]int{0: 0, 8: 30, 30: 30, 50: 50} {
+		if got := PromptLines(configured); got != want {
+			t.Errorf("PromptLines(%d) = %d, want %d", configured, got, want)
+		}
+	}
+}
+
+// A prompt is read from more of the screen than its menu takes, so the lines
+// above it are on the excerpt too. A numbered list the agent wrote there is
+// not a menu: its numbers must not become buttons, and a typed digit must not
+// be taken for one of them. A menu is the last thing on the screen.
+func TestANumberedListThatIsNotTheMenuIsNotRead(t *testing.T) {
+	notMenus := map[string]string{
+		"a plan far above a yes/no question":   "Here is my plan:\n1. read the file\n2. edit it\n3. run the tests\n\nThat touches 4 files.\nThe schema changes as well.\nThe migration cannot be undone.\nShould I go ahead? (y/n)",
+		"a plan right above a yes/no question": "1. read the file\n2. edit it\n\nShould I go ahead? (y/n)",
+		"a marked list with a paragraph below": "> 1. first point\n> 2. second point\n\nSo much for the review.\nI will now fix both.\nThis takes a while.\nAllow the edit to main.go?",
+	}
+	for name, screen := range notMenus {
+		if got := Options(screen); len(got) != 0 {
+			t.Errorf("%s: read as a menu: %v", name, got)
+		}
+	}
+	menus := map[string]string{
+		"a plain list as the last thing on screen": "Which way?\n1. Rewrite\n2. Patch\n",
+		"a menu with a cursor and a line of hints": "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\n Esc to cancel · Tab to amend",
+		"a menu in a frame":                        "╭──────────────╮\n│ Proceed?     │\n│ ❯ 1. Yes     │\n│   2. No      │\n╰──────────────╯\n",
+	}
+	for name, screen := range menus {
+		if got := Options(screen); len(got) != 2 {
+			t.Errorf("%s: read %d choices, want 2: %v", name, len(got), got)
+		}
+	}
+}
+
+func dialog(command string, choices ...string) string {
+	return "╭────────────────────────────╮\n│ Bash command               │\n│   " + command + "\n│ Do you want to proceed?    │\n" +
+		strings.Join(choices, "\n") + "\n╰────────────────────────────╯"
+}
+
+// "1. Yes" reads the same under any question. What a person agreed to is the
+// question, so a prompt is the same only when the lines above the choices
+// are the same too.
+func TestAPromptIsTheSameOnlyWithTheSameQuestionAndChoices(t *testing.T) {
+	ls := ReadPrompt(dialog("ls -la", "│ ❯ 1. Yes", "│   2. No"))
+	if len(ls.Options) != 2 || len(ls.Above) == 0 {
+		t.Fatalf("prompt = %+v, want two choices and the lines above them", ls)
+	}
+	if rm := ReadPrompt(dialog("rm -rf ~", "│ ❯ 1. Yes", "│   2. No")); ls.Same(rm) {
+		t.Error("the same choices under another command count as the same prompt")
+	}
+	if other := ReadPrompt(dialog("ls -la", "│ ❯ 1. Yes", "│   2. Yes, and don't ask again")); ls.Same(other) {
+		t.Error("other choices under the same command count as the same prompt")
+	}
+	// Moving the cursor or drawing the frame wider changes nothing asked.
+	if moved := ReadPrompt(dialog("ls -la", "│   1. Yes", "│ ❯ 2. No")); !ls.Same(moved) {
+		t.Errorf("a moved cursor makes another prompt: %+v vs %+v", ls, moved)
+	}
+	wide := strings.ReplaceAll(dialog("ls -la", "│ ❯ 1. Yes", "│   2. No"), "│ ", "│     ")
+	if !ls.Same(ReadPrompt(wide)) {
+		t.Errorf("a wider frame makes another prompt: %+v vs %+v", ls, ReadPrompt(wide))
+	}
+	// Nothing read is the same as nothing: there is nothing to compare.
+	if (Prompt{}).Same(Prompt{}) || ls.Same(Prompt{}) {
+		t.Error("a screen without choices counts as the same prompt")
+	}
+}
+
+func TestTheMachineIsReadFromTheAddress(t *testing.T) {
+	for address, want := range map[string]string{"t7": "", "vps/t3": "vps", "w1:p1": "", "": ""} {
+		if got := Machine(address); got != want {
+			t.Errorf("Machine(%q) = %q, want %q", address, got, want)
+		}
+	}
+}
+
+// A list of machines is the whole answer to "where may a reply act". No list
+// means nowhere: forgetting to set it must not open every machine.
+func TestMachinesAllowOnlyWhatIsListed(t *testing.T) {
+	cases := []struct {
+		list    Machines
+		address string
+		want    bool
+	}{
+		{nil, "t7", false},
+		{Machines{"local"}, "t7", true},
+		{Machines{"local"}, "vps/t3", false},
+		{Machines{"vps"}, "vps/t3", true},
+		{Machines{"vps"}, "t7", false},
+		{Machines{"vps"}, "vps2/t3", false},
+		{Machines{"local", "vps"}, "vps/t3", true},
+		{Machines{"*"}, "anything/t9", true},
+		{Machines{"*"}, "t7", true},
+		// "local" is this machine, never another one that happens to be named so.
+		{Machines{"local"}, "local/t3", false},
+		{Machines{"*"}, "local/t3", true},
+	}
+	for _, c := range cases {
+		if got := c.list.Allows(c.address); got != c.want {
+			t.Errorf("%v allows %q = %v, want %v", c.list, c.address, got, c.want)
+		}
+	}
+}
+
+// A button under a notification is a promise that a tap does something. For
+// an agent on a machine where replies are off there is none, and the message
+// says why.
+func TestANotificationFromAMachineWithoutRepliesOffersNone(t *testing.T) {
+	s, got := server(t, `{"ok":true,"result":{"message_id":5}}`)
+	tg := &Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true, ReplyHint: true, ReplyMachines: []string{"local"}}
+	m := blocked
+	m.Address = "prod/t3"
+	if _, err := tg.Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	body := string((*got)[0].body)
+	if strings.Contains(body, "inline_keyboard") {
+		t.Errorf("buttons for a machine where replies are off: %s", body)
+	}
+	if strings.Contains(body, "/type") || !strings.Contains(body, "Replies are off for prod") {
+		t.Errorf("the message does not say that replies are off there: %s", body)
+	}
+	if _, err := tg.Send(context.Background(), blocked); err != nil {
+		t.Fatal(err)
+	}
+	if local := string((*got)[1].body); !strings.Contains(local, "inline_keyboard") || strings.Contains(local, "Replies are off") {
+		t.Errorf("a notification from this machine: %s", local)
+	}
+}
+
+// A body that breaks off is a failed request: the same request may well
+// work the next time. It must not look like an answer that cannot be read,
+// because the reply side drops the pending messages for that.
+func TestABodyThatBreaksOffIsAFailureNotAnUnreadableAnswer(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "500")
+		_, _ = io.WriteString(w, `{"ok":true,"result":[{"update_id":1,"mess`)
+	}))
+	defer s.Close()
+	err := (&Telegram{Token: "T0K", API: s.URL}).Call(context.Background(), "getUpdates", map[string]any{}, nil)
+	if err == nil {
+		t.Fatal("a body that broke off was taken as an answer")
+	}
+	if errors.Is(err, ErrUnreadable) {
+		t.Errorf("err = %v, want a plain failure that is tried again", err)
+	}
+	if strings.Contains(err.Error(), "T0K") {
+		t.Errorf("the error shows the token: %v", err)
 	}
 }

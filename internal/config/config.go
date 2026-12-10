@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -46,6 +47,16 @@ type Notify struct {
 	Token  string `toml:"token"`
 	ChatID string `toml:"chat_id"`
 	Reply  bool   `toml:"reply"` // answer agents by replying to a notification
+	// AllowedUsers lists the Telegram user ids that may answer. A group chat
+	// needs it; a private chat does not. Users holds them once checked.
+	AllowedUsers []string `toml:"allowed_users"`
+	Users        []int64  `toml:"-"`
+	// ReplyMachines lists the machines whose agents may be answered: "local"
+	// for the one that runs herdr-push, others by name, "*" for all.
+	ReplyMachines []string `toml:"reply_machines"`
+	// Layout is how a notification looks: "rich" (laid out for reading,
+	// with a picture of the screen) unless it says "plain".
+	Layout string `toml:"layout"`
 
 	// discord, slack, webhook
 	URL     string            `toml:"url"`
@@ -120,6 +131,37 @@ func checkOn(on []string) error {
 }
 
 func (c *Config) check() error {
+	if err := c.defaults(); err != nil {
+		return err
+	}
+	if len(c.Notify) == 0 {
+		return errors.New("no [[notify]] service configured")
+	}
+	replies := 0
+	for i := range c.Notify {
+		n := &c.Notify[i]
+		if err := n.resolve(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
+		if required[n.Type] == nil {
+			return fmt.Errorf("notify %d: unknown type %q (use telegram, discord, slack, ntfy, bark, webhook)", i+1, n.Type)
+		}
+		if err := n.complete(); err != nil {
+			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
+		}
+		if n.Reply {
+			replies++
+		}
+	}
+	if replies > 1 {
+		return errors.New("reply = true can be set on one telegram service only")
+	}
+	return nil
+}
+
+// defaults fills in what the file leaves out, and checks the settings that
+// are for every service.
+func (c *Config) defaults() error {
 	if c.On == nil {
 		c.On = []string{"blocked", "done", "error"}
 	}
@@ -148,51 +190,114 @@ func (c *Config) check() error {
 	if *c.MinWorking < 0 || *c.Cooldown < 0 || *c.ScreenLines < 0 {
 		return errors.New("min_working, cooldown and screen_lines cannot be negative")
 	}
-	if len(c.Notify) == 0 {
-		return errors.New("no [[notify]] service configured")
+	return nil
+}
+
+// required are the settings each type of service cannot do without.
+var required = map[string][]string{
+	"telegram": {"token", "chat_id"}, "discord": {"url"}, "slack": {"url"},
+	"webhook": {"url"}, "ntfy": {"topic"}, "bark": {"device_key"},
+}
+
+// resolve fills in what a service's settings take from the environment, and
+// checks its events.
+func (n *Notify) resolve() error {
+	for _, f := range []*string{&n.Token, &n.ChatID, &n.URL, &n.Secret, &n.Server, &n.Topic, &n.DeviceKey} {
+		v, err := expand(*f)
+		if err != nil {
+			return err
+		}
+		*f = v
 	}
-	replies := 0
-	for i := range c.Notify {
-		n := &c.Notify[i]
-		for _, f := range []*string{&n.Token, &n.ChatID, &n.URL, &n.Secret, &n.Server, &n.Topic, &n.DeviceKey} {
-			v, err := expand(*f)
-			if err != nil {
-				return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-			}
-			*f = v
+	for k, v := range n.Headers {
+		ev, err := expand(v)
+		if err != nil {
+			return fmt.Errorf("header %s: %w", k, err)
 		}
-		for k, v := range n.Headers {
-			ev, err := expand(v)
-			if err != nil {
-				return fmt.Errorf("notify %d (%s): header %s: %w", i+1, n.Type, k, err)
-			}
-			n.Headers[k] = ev
-		}
-		if err := checkOn(n.On); err != nil {
-			return fmt.Errorf("notify %d (%s): %w", i+1, n.Type, err)
-		}
-		need := map[string][]string{
-			"telegram": {"token", "chat_id"}, "discord": {"url"}, "slack": {"url"},
-			"webhook": {"url"}, "ntfy": {"topic"}, "bark": {"device_key"},
-		}[n.Type]
-		if need == nil {
-			return fmt.Errorf("notify %d: unknown type %q (use telegram, discord, slack, ntfy, bark, webhook)", i+1, n.Type)
-		}
-		values := map[string]string{"token": n.Token, "chat_id": n.ChatID, "url": n.URL, "topic": n.Topic, "device_key": n.DeviceKey}
-		for _, k := range need {
-			if values[k] == "" {
-				return fmt.Errorf("notify %d (%s): %s is required", i+1, n.Type, k)
-			}
-		}
-		if n.Reply {
-			if n.Type != "telegram" {
-				return fmt.Errorf("notify %d (%s): reply is only supported for telegram", i+1, n.Type)
-			}
-			replies++
+		n.Headers[k] = ev
+	}
+	return checkOn(n.On)
+}
+
+// complete checks that a service of a known type has what it needs.
+func (n *Notify) complete() error {
+	values := map[string]string{"token": n.Token, "chat_id": n.ChatID, "url": n.URL, "topic": n.Topic, "device_key": n.DeviceKey}
+	for _, k := range required[n.Type] {
+		if values[k] == "" {
+			return fmt.Errorf("%s is required", k)
 		}
 	}
-	if replies > 1 {
-		return errors.New("reply = true can be set on one telegram service only")
+	if err := n.checkReply(); err != nil {
+		return err
+	}
+	return n.checkLayout()
+}
+
+// checkReply checks the settings that decide who may answer agents.
+func (n *Notify) checkReply() error {
+	if !n.Reply {
+		if len(n.AllowedUsers) > 0 {
+			return errors.New("allowed_users needs reply = true")
+		}
+		if n.ReplyMachines != nil {
+			return errors.New("reply_machines needs reply = true")
+		}
+		return nil
+	}
+	if n.Type != "telegram" {
+		return errors.New("reply is only supported for telegram")
+	}
+	n.Users = nil
+	for _, u := range n.AllowedUsers {
+		id, err := strconv.ParseInt(strings.TrimSpace(u), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("allowed_users: %q is not a Telegram user id (a positive number)", u)
+		}
+		n.Users = append(n.Users, id)
+	}
+	// A private chat's id is a positive number: the id of the one person in
+	// it. Anything else is a group or a channel, where the chat id lets in
+	// everyone who can post there.
+	if id, err := strconv.ParseInt(n.ChatID, 10, 64); (err != nil || id <= 0) && len(n.Users) == 0 {
+		return errors.New("reply in a group needs allowed_users: the Telegram user ids that may answer agents")
+	}
+	return n.checkMachines()
+}
+
+// The layouts of a Telegram notification.
+const (
+	layoutRich  = "rich"
+	layoutPlain = "plain"
+)
+
+// checkLayout checks how a service's notifications are to look.
+func (n *Notify) checkLayout() error {
+	switch {
+	case n.Layout == "":
+		return nil
+	case n.Type != "telegram":
+		return errors.New("layout is only for telegram")
+	case n.Layout != layoutRich && n.Layout != layoutPlain:
+		return fmt.Errorf("layout: %q is not rich or plain", n.Layout)
+	}
+	return nil
+}
+
+// checkMachines checks where replies may act. Left out, that is the machine
+// that runs herdr-push and no other: a Telegram account that can answer is a
+// keyboard for every machine herdr reaches.
+func (n *Notify) checkMachines() error {
+	if n.ReplyMachines == nil {
+		n.ReplyMachines = []string{notify.LocalMachine}
+		return nil
+	}
+	if len(n.ReplyMachines) == 0 {
+		return errors.New(`reply_machines is empty, so replies would act nowhere; leave it out for ["local"], or set reply = false`)
+	}
+	for _, m := range n.ReplyMachines {
+		if m == "" || strings.ContainsAny(m, "/ \t\r\n") {
+			return fmt.Errorf("reply_machines: %q is not a machine name (for the address prod/t3, the name is prod)", m)
+		}
 	}
 	return nil
 }
@@ -201,7 +306,7 @@ func (c *Config) check() error {
 func (n Notify) Notifier() notify.Notifier {
 	switch n.Type {
 	case "telegram":
-		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply}
+		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines, Plain: n.Layout == layoutPlain}
 	case "discord":
 		return &notify.Discord{URL: n.URL}
 	case "slack":
@@ -246,6 +351,10 @@ min_working = 30
 
 # Lines of the agent's screen to include, so you can see what it asks. 0 = none.
 # The screen can contain code and secrets: keep it low for services you share.
+# Telegram gets more than screen_lines, unless this is 0. In its rich layout:
+# what the agent wrote last, and a picture of its screen (60 lines at most).
+# With reply = true: at least 30 lines of a prompt, so that its choices can
+# be shown as buttons. Every other service gets screen_lines and no more.
 screen_lines = 8
 
 # Uncomment the services you use. Several can be on at once.
@@ -255,6 +364,9 @@ screen_lines = 8
 # token = "${TELEGRAM_BOT_TOKEN}"   # from @BotFather
 # chat_id = "123456789"             # your chat with the bot; see the README
 # reply = false                     # true: reply to a notification to answer that agent
+# reply_machines = ["local"]        # where a reply may act: this machine; add others by name, or "*"
+# allowed_users = ["123456789"]     # needed in a group chat: the Telegram user ids that may answer
+# layout = "rich"                   # "plain": text and screen_lines lines of the screen, no picture
 
 # [[notify]]
 # type = "discord"

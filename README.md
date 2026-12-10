@@ -8,14 +8,20 @@ It works with both herdr runtimes:
 - **the herdr TUI** (`herdr` server)
 
 ```
-⚠️ api / 1 · claude-code needs permission
+⚠️ api / 1 (t7) · claude-code needs permission
 Fix the flaky login test — Run rm -rf build?
 ┌──────────────────────────────┐
 │ Allow this command?          │
-│ 1. Yes  2. No                │
+│ ❯ 1. Yes                     │
+│   2. No                      │
 └──────────────────────────────┘
-Reply to answer · /keys esc · /read
+Tap a choice or reply with its number · /type your text · /keys esc · /read
+[ 1 · Yes ]
+[ 2 · No ]
+[ ⎋ Esc ] [ 📄 Read ]
 ```
+
+The address in brackets says where the agent runs: `t7` is on this machine, `vps/t7` on the machine herdr calls `vps`.
 
 The herdr mobile app shows a banner only while it is open, because iOS closes SSH in the background. herdr-push runs next to your agents and pushes through a service your phone already listens to.
 
@@ -35,7 +41,19 @@ brew install --cask yatping/tap/herdr-push
 go install github.com/yatping/herdr-push@latest
 ```
 
+**From source**, to run exactly the code you have read:
+
+```sh
+git clone https://github.com/yatping/herdr-push
+cd herdr-push
+go test ./... && go build -o ~/.local/bin/herdr-push .
+```
+
 herdr-push is one binary with no runtime dependencies.
+
+The reply rules in this README (who may answer, on which machines, which prompt) are not in a release yet. Until one has them, Homebrew, the download and `go install …@latest` give you the older behaviour: build the branch that contains this README, from your checkout of it.
+
+The release archives and the Homebrew cask are not built by this repository's CI, and they are not signed or notarized. The cask removes the macOS quarantine flag so the binary starts. herdr-push can type into your agents, so if that matters to you, build it from source.
 
 `go install` puts it in `$(go env GOPATH)/bin` (usually `~/go/bin`). If your shell says `command not found`, add that folder to your `PATH`, or link it next to `hc`:
 
@@ -62,7 +80,24 @@ By default herdr-push follows every herdr it finds running (`source = "auto"`). 
 | `done` | an agent finishes a turn. herdr reports a turn finished in the pane you are looking at as `idle` instead of `done`, so `working → idle` counts too |
 | `error` | an agent reports an error |
 
-Only changes notify. Starting herdr-push does not replay what is already on screen, and the same event for the same agent is quiet for `cooldown` seconds (default 10). A finished turn notifies only when the agent worked on it for at least `min_working` seconds (default 30, waiting for you included), so quick answers you watched come in stay quiet; `blocked` always notifies. Set `min_working = 0` to hear about every turn. Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it asks. Set `screen_lines = 0` for services you share with others, because the screen can show code or secrets.
+Only changes notify. Starting herdr-push does not replay what is already on screen, with one exception: an agent that already waits for you is announced, because without a notification there is nothing to answer.
+
+Every prompt notifies, also the second one a few seconds after the first, and a new question from an agent that never stopped waiting. A repeated `done` or `error` for the same agent is quiet for `cooldown` seconds (default 10). A finished turn notifies only when the agent worked on it for at least `min_working` seconds (default 30, waiting for you included), so quick answers you watched come in stay quiet. Set `min_working = 0` to hear about every turn.
+
+Each notification includes the last `screen_lines` lines of the agent's screen (default 8), so you can see what it did. Set `screen_lines = 0` to send no screen at all, for example for services you share with others: the screen can show code or secrets.
+
+One service gets more than `screen_lines`, unless that is 0: Telegram.
+
+- In its rich layout (the default) it gets what the agent wrote last and a picture of the agent's screen, 60 lines at most. See "What a notification shows" below.
+- With `reply = true` it gets at least 30 lines of a prompt it can answer, so the question and all its choices are on the message.
+
+Every other service gets `screen_lines` and no more. So does Telegram with `layout = "plain"` and without `reply = true`.
+
+After the connection to herdr was interrupted, herdr-push compares the new state with what it knew and tells you what changed in between.
+
+Each service gets its notification on its own: a service that is slow does not hold up the others.
+
+A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That can happen when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so. A notification that left and got no answer is not sent again, because it may have arrived.
 
 ## Services
 
@@ -78,8 +113,30 @@ Several services can be on at once, and each can take its own events (`on = ["bl
 type = "telegram"
 token = "${TELEGRAM_BOT_TOKEN}"
 chat_id = "123456789"
-reply = true   # optional, see below
+reply = true                    # optional, see "Reply from Telegram"
+# reply_machines = ["local"]    # where a reply may act; this machine unless you list others
+# allowed_users = ["123456789"] # needed when chat_id is a group
+# layout = "plain"              # text and the screen as it is, see below
 ```
+
+#### What a notification shows
+
+A Telegram notification is laid out for reading on a phone:
+
+- a heading: which agent, and what happened
+- what the agent wrote last, as text
+- for a prompt: the command it wants to run or the change it wants to make, as code; then the question, and what each choice means where the screen says so
+- **Full screen**: a picture of the agent's screen, folded away. It is open when nothing else on the message shows what is asked.
+
+A prompt and an error ring. A finished turn arrives without a sound.
+
+herdr-push reads these parts out of the screen, and it only knows how Claude Code draws one. For every other agent, and for a Claude Code screen it does not recognise, the message has the heading, herdr's own line about the agent and the picture, opened. Nothing is guessed. The buttons under a prompt do not depend on this: they are read the same way for every agent, see "Reply from Telegram".
+
+The picture is 80 cells wide. Longer lines are wrapped, so a wide terminal stays readable on a phone. A character takes the cells a terminal gives it: two for Chinese, Japanese and Korean writing and most emoji. The picture's font has no shapes for those. Each is drawn as `?` in its two cells, so the columns of the screen still line up.
+
+When Telegram refuses a message in this layout, the same notification goes out in the plain one: text, and the screen as it is. `layout = "plain"` sends every notification that way, with `screen_lines` lines of the screen and no picture. Use it if your Telegram app shows the rich layout badly.
+
+Telegram refuses messages from a bot that sends too many at once: it allows about one a second in one chat, and 20 a minute in a group. When that happens, herdr-push waits as long as Telegram says and sends the message then. Messages that wait together leave one second apart. A notification is given up when Telegram asks for more than two minutes of waiting in all, or keeps refusing it; the log says which notification. A prompt that arrives late this way may be about a question the agent no longer asks: its buttons then press nothing, and tapping one sends you the current screen.
 
 ### Discord
 
@@ -142,27 +199,51 @@ headers = { Authorization = "Bearer ${HOOK_TOKEN}" }
 
 ## Reply from Telegram
 
-With `reply = true` on the Telegram service, a **blocked** notification comes with buttons: one per numbered choice on the agent's screen (`1 · Yes`, `2 · No`, …), plus **Esc** and **Read**. A tap presses that key in the agent, the way you would at the keyboard, and the buttons go away. A choice only works while the agent still waits: tapped later, it does nothing, so it can't land in whatever the agent shows by then.
+With `reply = true` on the Telegram service you can answer agents from the chat.
 
-You can also reply to any notification to type into that agent and press Enter: `1`, `y`, or a sentence.
+**When an agent asks something** (a `blocked` notification), the message has a button for every numbered choice that was read from its screen (`1 · Yes`, `2 · No`, …), plus **Esc** and **Read**. A tap presses that key in the agent. Replying to the message with the number does the same. There is no button for a choice that could not be read: you get Esc and Read, and `/keys` below.
+
+The message says what became of its prompt. After you answer from Telegram, its heading changes to **✓ … you chose 1 · Yes**. After `/keys` or `/type` it reads **✓ … answered from here**. When the agent goes on without an answer from Telegram, for example because you answered at the keyboard, the message loses its buttons and reads **◽ … no longer asked**. When `/read` sends a newer message for the same prompt, the older one loses its buttons and reads **◽ … see the newer message**. When an answer could not be delivered, the message reads **◽ … not answered from here · reply /read**. It does not say that nothing was pressed: a press that was reported as failed can still have arrived, so look at the screen before you answer again. A message in the plain layout has no heading to change: a tap is confirmed by a message there.
+
+**When an agent does not wait for anything**, reply to any of its notifications with a sentence. It is typed into the agent and sent with Enter, as its next message.
 
 In a reply:
 
-- `/keys esc`, `/keys down enter` or `/keys ctrl+c` press keys
-- `/read` shows the agent's screen now
+- `/type your text` types text into what the agent asks and presses Enter. A plain reply is not typed into a prompt: each letter would be a key press in a dialog.
+- `/keys esc`, `/keys down enter` or `/keys ctrl+c` press keys.
+- `/read` shows the agent's screen now, in the same layout as a notification. You can reply to that message as to a notification.
 
 Anywhere, `/agents` lists agents and their state.
 
-Replies are a remote keyboard for your machine, so herdr-push limits them:
+### What a reply can and cannot do
 
-- They are off unless you set `reply = true`.
-- Only messages from the configured `chat_id` are read. Everything else is dropped unread.
-- A reply reaches only the agent its notification was about. A plain message reaches no agent.
-- Messages sent while herdr-push was not running are skipped, so an old answer can't reach an agent that has moved on.
+Replies are a remote keyboard, so herdr-push limits them.
 
-Anyone who can post in that chat can type into your agents. Use a private chat with your bot, not a group.
+**Who.** Only the configured `chat_id` is read, and in it only the right person:
 
-The link between a notification and its agent is kept in memory for the last 1,000 notifications. After a restart, reply to a newer notification.
+- In a private chat with the bot, the sender must be the person the chat belongs to.
+- In a group, set `allowed_users` to the Telegram user ids that may answer. herdr-push does not start with `reply = true` on a group without it. Messages posted in the name of the group (anonymous admins) are ignored.
+
+**Where.** A reply acts only on the machines in `reply_machines`. Left out, that is `["local"]`: the machine that runs herdr-push. Add others by the name in their address (`prod` for `prod/t3`), or `"*"` for all. Agents on other machines still notify; their messages have no buttons and say that replies are off there. `/read` works for them.
+
+**Which prompt.** herdr says "blocked" for one prompt and for the next alike. So while an agent waits, herdr-push presses a key only when all of this holds:
+
+- The message is the newest one that showed what the agent asks, and the agent's status has not changed since.
+- That message has not answered yet. Each message answers once.
+- If the message showed numbered choices: the screen, read again at that moment, still shows the same choices under the same six lines above them. A panel that Claude Code shows at the right of its transcript does not count: it is left out of the lines a prompt is read from, so a diff that scrolls there does not make an answer fail.
+
+Otherwise nothing is pressed, and you get the screen as it is now, in a message that can answer. `/read` gives you such a message at any time, for example after herdr-push lost its connection to herdr: nobody knows what an agent did in between, so messages from before answer nothing.
+
+**When.** Messages sent while herdr-push was not running are skipped, so an old answer can't reach an agent that has moved on. The link between a notification and its agent is kept in memory for the last 1,000 messages; after a restart, agents that wait are announced again.
+
+### What remains
+
+- **Telegram sees it.** Notifications, screens and your replies pass through Telegram. Bot chats are not end-to-end encrypted. In the rich layout Telegram gets more of a screen than `screen_lines`: what the agent wrote last, and a picture of up to 60 lines. Use `screen_lines = 0` if screens must not leave the machine; buttons for choices then go away, because they come from the screen.
+- **Your Telegram account is the key.** Whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, keep the token out of the config file (`token = "${TELEGRAM_BOT_TOKEN}"`), and list only the machines you want to answer from a phone.
+- **There is a moment between the check and the key press.** `hc keys` has no "only if it still asks this" option, so an agent that changes its prompt in that moment gets the key. The checks above make that moment short; they cannot remove it.
+- **Six lines are not everything.** Two prompts with the same choices and the same six lines above them look the same to herdr-push. A prompt without numbered choices cannot be compared with the screen at all; for it, the first two checks are all there is.
+- **Text and keys to an agent that does not wait.** The checks above are for an agent that waits. For one that does not, by what herdr-push knows, a reply is typed and `/keys` are pressed without them. If the agent started to ask something a moment ago, `hc send` still refuses the text, because it is never forced. `/keys` has no such safeguard, and neither has text through the herdr TUI: both can land in that new prompt.
+- **A reported failure can still land.** herdr-push gives `hc` 15 seconds; `hc send` may hold text longer than that for a draft in the terminal. If a reply says it failed, look before you send it again.
 
 ## Keep it running
 
@@ -179,11 +260,11 @@ The link between a notification and its agent is kept in memory for the last 1,0
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>/tmp/herdr-push.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/herdr-push.log</string>
 </dict></plist>
 ```
 
-Use the path `command -v herdr-push` prints. `PATH` must include the folder where `hc` lives (the herdr app installer puts it in `~/.local/bin`).
+Use the path `command -v herdr-push` prints. `PATH` must include the folder where `hc` lives (the herdr app installer puts it in `~/.local/bin`). The log names agents and what was pressed, so it goes to your own `~/Library/Logs`, not to `/tmp`, which every user of the machine can read and write.
 
 **Linux (systemd user unit).** Save this as `~/.config/systemd/user/herdr-push.service`, then run `systemctl --user enable --now herdr-push`:
 
@@ -202,7 +283,7 @@ WantedBy=default.target
 
 ## How it works
 
-- **herdr app:** herdr-push follows `hc events --json`, which gives a snapshot and then one line per change. Agents report their state through OSC 7501. Replies go through `hc send` (with `--force` when the agent is blocked, so the text answers its dialog) and `hc keys`.
+- **herdr app:** herdr-push follows `hc events --json`, which gives a snapshot and then one line per change. Agents report their state through OSC 7501. Replies go through `hc send` and `hc keys`. Only `/type` into an agent that waits uses `hc send --force`. The address and the text follow a `--`, so a reply that starts with a dash is text and not an option of `hc`.
 - **herdr TUI:** herdr-push talks to the server socket (`~/.config/herdr/herdr.sock`, `HERDR_SESSION` or `HERDR_SOCKET_PATH`).
   - It subscribes to `pane.created` and `pane.closed`, plus `pane.agent_status_changed` for every pane. A status subscription names one pane, so it subscribes again when panes come and go, and reconciles with `session.snapshot`.
   - Replies use `pane.send_input` and `pane.send_keys`.
@@ -211,7 +292,9 @@ Remote machines that herdr-core manages show up like local ones, with addresses 
 
 ## Status
 
-This is early. The herdr app path is tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
+This is early. The herdr app path was tested end to end against herdr-core 0.1.22: an agent that blocks, gets an answer through a reply, and finishes. The rules in "What a reply can and cannot do" came after that. They are covered by tests that run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal, and have not yet been run against a live bot. The TUI path is tested against a fake server that follows the published herdr socket API (protocol 22). Reports from TUI users are very welcome.
+
+The rich Telegram layout was sent to a live bot and its parts were read from Claude Code 2.1 screens at 80 and 200 columns, with and without a side panel. Telegram accepted the program's own requests for a rich prompt, for taking its buttons away and for changing its heading with the picture kept. Those requests were sent with curl, not by a running herdr-push. A tap on a rich message that a running herdr-push answers end to end is covered by tests against a fake Telegram API and was not yet seen with a live bot. Other agents get the picture only. How many cells a character takes was measured on the terminal of hc 0.1.23, and where Claude Code breaks a line of wide characters was not measured: another terminal may count some characters differently, and a side panel is then not left out of that screen. The `screen_lines` lines that the plain layout and the other services show are without the side panel only when five of them or more have its border; herdr-push does not read more of a screen to find out.
 
 Not supported yet:
 

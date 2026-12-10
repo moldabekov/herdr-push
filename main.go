@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -179,33 +178,20 @@ func run(path string) error {
 		nt := n.Notifier()
 		w.Targets = append(w.Targets, watch.Target{Notifier: nt, Wants: func(ev string) bool { return n.Wants(ev, c.On) }})
 		if n.Reply {
-			bot := nt.(*notify.Telegram)
 			replies = &reply.Telegram{
-				Bot:         bot,
-				ScreenLines: *c.ScreenLines,
-				Logf:        log.Printf,
-				Agents:      w.Agents,
-				Lookup: func(key string) (herdr.Backend, herdr.Agent, bool) {
-					a, ok := w.Agent(key)
-					if !ok {
-						return nil, a, false
-					}
-					b, ok := byName[a.Source]
-					return b, a, ok
-				},
+				Bot:          nt.(*notify.Telegram),
+				Watcher:      w,
+				Backends:     byName,
+				AllowedUsers: n.Users,
+				ScreenLines:  *c.ScreenLines,
+				Logf:         log.Printf,
 			}
-			w.OnSent = func(sent notify.Notifier, s notify.Sent, a herdr.Agent) {
-				if sent != bot || s.ID == "" {
-					return
-				}
-				if id, err := strconv.ParseInt(s.ID, 10, 64); err == nil {
-					replies.Remember(id, a.Key())
-				}
-			}
+			w.OnSent = replies.Delivered
+			w.OnChange = replies.Changed
 		}
 	}
 	if replies != nil {
-		log.Printf("telegram replies on for chat %s", replies.Bot.ChatID)
+		log.Printf("telegram replies on for chat %s, acting on machines %v", replies.Bot.ChatID, []string(replies.Bot.ReplyMachines))
 		go replies.Run(ctx)
 	}
 	w.Run(ctx)

@@ -13,11 +13,15 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Message is one notification about one agent.
@@ -32,18 +36,32 @@ type Message struct {
 	Msg     string `json:"msg,omitempty"`
 	Screen  string `json:"screen,omitempty"` // the last lines of the agent's screen
 	Time    string `json:"time"`
+	// Full is the whole screen. Only a service that asks for it gets it,
+	// see Fuller, and it never leaves in a webhook.
+	Full string `json:"-"`
 }
 
-// Headline is the first line of a notification, e.g. "⚠️ api / 1 · claude-code needs you".
+// Place names where an agent runs: its space and tab, then its address.
+// The address is always shown because it carries the machine (vps/t3), and
+// two machines can have the same space and tab label.
+func Place(where, address string) string {
+	switch {
+	case where == "":
+		return address
+	case address == "":
+		return where
+	}
+	return where + " (" + address + ")"
+}
+
+// Headline is the first line of a notification, e.g.
+// "⚠️ api / 1 (vps/t3) · claude-code needs you".
 func (m Message) Headline() string {
 	name := m.App
 	if name == "" {
 		name = "agent"
 	}
-	where := m.Where
-	if where == "" {
-		where = m.Address
-	}
+	where := Place(m.Where, m.Address)
 	switch m.Event {
 	case "blocked":
 		need := "needs you"
@@ -55,6 +73,8 @@ func (m Message) Headline() string {
 		return fmt.Sprintf("❌ %s · %s hit an error", where, name)
 	case "test":
 		return "🔔 herdr-push test"
+	case "look":
+		return fmt.Sprintf("👀 %s · %s", where, name)
 	default:
 		return fmt.Sprintf("✅ %s · %s is done", where, name)
 	}
@@ -75,6 +95,12 @@ func (m Message) Detail() string {
 // Sent identifies a delivered message, for services that can receive replies.
 type Sent struct {
 	ID string // e.g. the Telegram message id
+	// Body is a rich Telegram message without its heading and without the
+	// line that says how to answer, kept to edit the message later. It is
+	// empty for a plain one.
+	Body string
+	// Photo is the file id of the message's picture, when it has one.
+	Photo string
 }
 
 // Notifier delivers messages to one service.
@@ -83,30 +109,103 @@ type Notifier interface {
 	Send(ctx context.Context, m Message) (Sent, error)
 }
 
+// Answerer is a Notifier whose messages can be answered: a reply to one can
+// act on the agent it is about. Telegram with replies on is one.
+type Answerer interface {
+	// Answers reports whether a reply may act on the agent at address.
+	Answers(address string) bool
+}
+
 // Client is the HTTP client notifiers use. It has no timeout of its own:
 // each request takes its deadline from its context, because a Telegram long
 // poll waits far longer than a notification should.
 var Client = &http.Client{}
 
+// NotSent is the error of a request that never left: no connection was
+// made, or it failed before any of the request was written to it. Nothing
+// arrived, so the same request may be made again without arriving twice.
+type NotSent struct{ Err error }
+
+func (e *NotSent) Error() string { return e.Err.Error() }
+func (e *NotSent) Unwrap() error { return e.Err }
+
 // DefaultTimeout bounds a request whose context has no deadline.
 var DefaultTimeout = 15 * time.Second
+
+// ErrUnreadable marks an answer that arrived but cannot be used: larger than
+// the cap, or not the JSON the service promises. Asking again gets the same
+// answer, so a caller must not simply retry.
+var ErrUnreadable = errors.New("unreadable response")
+
+// TelegramMaxResponse caps a Bot API response. A full batch of 100 updates
+// stays far below it.
+var TelegramMaxResponse = 16 << 20
 
 // post sends body to target. Errors never contain target's path or query:
 // Telegram puts the bot token in the path, and Discord and Slack webhook URLs
 // are secrets themselves.
 func post(ctx context.Context, target string, body []byte, header http.Header) ([]byte, error) {
+	return postLimit(ctx, target, body, header, 1<<20)
+}
+
+// postLimit is post with a cap on the response size. A larger response is
+// ErrUnreadable: cutting it would hand the caller half a document.
+func postLimit(ctx context.Context, target string, body []byte, header http.Header, limit int) ([]byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
 		defer cancel()
 	}
-	host := "the service"
-	if u, err := url.Parse(target); err == nil && u.Host != "" {
-		host = u.Host
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	host := hostOf(target)
+	// Once its headers are written, a request may have arrived.
+	var left atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { left.Store(true) }}
+	req, err := newPost(httptrace.WithClientTrace(ctx, trace), target, body, header)
 	if err != nil {
 		return nil, fmt.Errorf("bad URL for %s", host)
+	}
+	resp, err := Client.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err // drop the URL that url.Error prints
+		}
+		err = fmt.Errorf("%s: %w", host, err)
+		if !left.Load() {
+			return nil, &NotSent{Err: err}
+		}
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	if resp.StatusCode/100 != 2 {
+		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
+	}
+	if err != nil {
+		// The body broke off. That is a failed request, not an answer that
+		// cannot be read: asking again may well work.
+		return nil, fmt.Errorf("%s: the response broke off: %w", host, err)
+	}
+	if len(out) > limit {
+		return nil, fmt.Errorf("%s: %w: larger than %d bytes", host, ErrUnreadable, limit)
+	}
+	return out, nil
+}
+
+// hostOf names the host of a URL for an error message, without the rest.
+func hostOf(target string) string {
+	if u, err := url.Parse(target); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "the service"
+}
+
+// newPost builds a POST of body with header. A body without a content type
+// is JSON.
+func newPost(ctx context.Context, target string, body []byte, header http.Header) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
 	for k, vs := range header {
 		for _, v := range vs {
@@ -116,20 +215,7 @@ func post(ctx context.Context, target string, body []byte, header http.Header) (
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := Client.Do(req)
-	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
-			err = uerr.Err // drop the URL that url.Error prints
-		}
-		return nil, fmt.Errorf("%s: %w", host, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode/100 != 2 {
-		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
-	}
-	return out, nil
+	return req, nil
 }
 
 func jsonBody(v any) []byte {
@@ -175,6 +261,73 @@ type Telegram struct {
 	API    string // https://api.telegram.org unless set (for tests)
 	// ReplyHint adds a line saying how to answer, when replies are on.
 	ReplyHint bool
+	// ReplyMachines lists the machines whose agents may be answered. Empty
+	// means none.
+	ReplyMachines Machines
+	// Clock is the real time unless set (for tests).
+	Clock Clock
+	// Plain sends every message in the plain layout, never the rich one.
+	Plain bool
+	// Logf takes what the bot has to say; log.Printf unless set.
+	Logf func(format string, args ...any)
+
+	pace      pace                         // holds messages back after Telegram refused one
+	plainOnly atomic.Bool                  // this Bot API was found to have no rich messages
+	draw      func(string) ([]byte, error) // picture.PNG unless set (for tests)
+}
+
+// Machines lists the machines whose agents may be answered: LocalMachine for
+// the one that runs herdr-push, others by the name herdr gives them, and
+// AnyMachine for all.
+type Machines []string
+
+const (
+	LocalMachine = "local"
+	AnyMachine   = "*"
+)
+
+// Machine returns the machine an agent's address is on: "vps" for "vps/t3",
+// and "" for an agent on the machine that runs herdr-push.
+func Machine(address string) string {
+	if m, _, remote := strings.Cut(address, "/"); remote {
+		return m
+	}
+	return ""
+}
+
+// Allows reports whether an agent at address may be answered. An empty list
+// allows nothing, so a list that was never set opens no machine.
+// LocalMachine stands for this machine only, not for another one that
+// happens to have that name.
+func (ms Machines) Allows(address string) bool {
+	m := Machine(address)
+	for _, listed := range ms {
+		switch {
+		case listed == AnyMachine:
+			return true
+		case listed == LocalMachine:
+			if m == "" {
+				return true
+			}
+		case listed == m:
+			return true
+		}
+	}
+	return false
+}
+
+// RepliesOff is what a person is told about an agent that may not be
+// answered.
+func RepliesOff(address string) string {
+	if m := Machine(address); m != "" {
+		return "Replies are off for " + m + ". To answer its agents from here, add \"" + m + "\" to reply_machines in the config."
+	}
+	return "Replies are off for this machine. To answer its agents from here, add \"" + LocalMachine + "\" to reply_machines in the config."
+}
+
+// Answers reports whether a reply may act on the agent at address.
+func (t *Telegram) Answers(address string) bool {
+	return t.ReplyHint && t.ReplyMachines.Allows(address)
 }
 
 func (t *Telegram) Name() string { return "telegram" }
@@ -184,32 +337,6 @@ func (t *Telegram) api() string {
 		return strings.TrimRight(t.API, "/")
 	}
 	return "https://api.telegram.org"
-}
-
-// Call invokes a Bot API method and decodes its result.
-func (t *Telegram) Call(ctx context.Context, method string, params any, result any) error {
-	out, err := post(ctx, t.api()+"/bot"+t.Token+"/"+method, jsonBody(params), nil)
-	if err != nil {
-		if t.Token != "" && strings.Contains(err.Error(), t.Token) { // belt and braces
-			return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), t.Token, "<token>"))
-		}
-		return fmt.Errorf("telegram %s: %w", method, err)
-	}
-	var resp struct {
-		OK          bool            `json:"ok"`
-		Result      json.RawMessage `json:"result"`
-		Description string          `json:"description"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil {
-		return fmt.Errorf("telegram %s: %w", method, err)
-	}
-	if !resp.OK {
-		return fmt.Errorf("telegram %s: %s", method, resp.Description)
-	}
-	if result != nil {
-		return json.Unmarshal(resp.Result, result)
-	}
-	return nil
 }
 
 // Text renders a message as Telegram HTML.
@@ -222,11 +349,21 @@ func (t *Telegram) Text(m Message, reply bool) string {
 	if m.Screen != "" {
 		b.WriteString("\n<pre>" + html.EscapeString(keepTail(m.Screen, 3000)) + "</pre>")
 	}
-	if reply && m.Event != "test" {
-		b.WriteString("\n<i>Reply to answer · /keys esc · /read</i>")
+	switch {
+	case !reply || m.Event == "test":
+	case m.Event == "blocked":
+		b.WriteString("\n<i>" + hintPrompt + "</i>")
+	default:
+		b.WriteString("\n<i>" + hintOther + "</i>")
 	}
 	return b.String()
 }
+
+// The line under a notification that says how to answer it.
+const (
+	hintPrompt = "Tap a choice or reply with its number · /type your text · /keys esc · /read"
+	hintOther  = "Reply to send it a message · /keys esc · /read"
+)
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
 func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (int64, error) {
@@ -235,12 +372,18 @@ func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (in
 
 // Button is one inline keyboard button. Data comes back in a callback query.
 type Button struct {
-	Text string `json:"text"`
-	Data string `json:"callback_data"`
+	Text  string `json:"text"`
+	Data  string `json:"callback_data"`
+	Style string `json:"style,omitempty"` // success, primary or danger; none when empty
 }
 
 // SendWithButtons posts HTML text with rows of inline buttons.
 func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int64, rows [][]Button) (int64, error) {
+	return t.sendPlain(ctx, text, replyTo, rows, false)
+}
+
+// sendPlain is SendWithButtons that can also post without a sound.
+func (t *Telegram) sendPlain(ctx context.Context, text string, replyTo int64, rows [][]Button, silent bool) (int64, error) {
 	params := map[string]any{"chat_id": t.ChatID, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
 	if replyTo != 0 {
 		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
@@ -248,27 +391,50 @@ func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int
 	if len(rows) > 0 {
 		params["reply_markup"] = map[string]any{"inline_keyboard": rows}
 	}
+	if silent {
+		params["disable_notification"] = true
+	}
 	var res struct {
 		MessageID int64 `json:"message_id"`
 	}
-	if err := t.Call(ctx, "sendMessage", params, &res); err != nil {
+	if err := t.send(ctx, methodSendMessage, params, nil, &res); err != nil {
 		return 0, err
 	}
 	return res.MessageID, nil
 }
 
-// Buttons for a blocked agent: one per numbered option on its screen (or 1
-// and 2 when none can be read), then Esc and Read. A tap presses that key.
+// MinPromptLines is how many lines of a screen that shows a prompt are read
+// at least, for a service that can answer it: enough for the question and
+// all its choices.
+const MinPromptLines = 30
+
+// PromptLines is how many lines to read of a screen that shows a prompt, for
+// a screen_lines setting. Zero means reading is off, and it stays off.
+func PromptLines(configured int) int {
+	if configured <= 0 {
+		return 0
+	}
+	return max(configured, MinPromptLines)
+}
+
+// Buttons for a blocked agent: one per numbered option read from its screen,
+// then Esc, and Read when the message shows a screen. A tap presses that key.
+//
+// A choice that could not be read gets no button: a person must see what a
+// key means before pressing it.
 func Buttons(m Message) [][]Button {
-	opts := Options(m.Screen)
-	if len(opts) == 0 {
-		opts = []Option{{Key: "1", Label: "1"}, {Key: "2", Label: "2"}}
-	}
 	var rows [][]Button
-	for _, o := range opts {
-		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key}})
+	yes := false
+	for _, o := range Options(m.Screen) {
+		colour := style(o, yes)
+		yes = yes || colour == styleYes
+		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key, Style: colour}})
 	}
-	return append(rows, []Button{{Text: "⎋ Esc", Data: "key:esc"}, {Text: "📄 Read", Data: "read"}})
+	last := []Button{{Text: "⎋ Esc", Data: "key:esc"}}
+	if m.Screen != "" {
+		last = append(last, Button{Text: "📄 Read", Data: "read"})
+	}
+	return append(rows, last)
 }
 
 // Option is one numbered choice an agent offers, such as "1. Yes".
@@ -277,34 +443,112 @@ type Option struct {
 	Label string // "1 · Yes"
 }
 
-var optionLine = regexp.MustCompile(`^[\s│|]*(?:[❯›>▶→*]\s*)?([1-9])[.)]\s+(.+?)[\s│|]*$`)
+// Prompt is what a screen asks, as far as it can be read: the numbered
+// choices at its bottom and the lines right above them, where the question
+// is.
+type Prompt struct {
+	Options []Option
+	Above   []string // the lines above the choices, nearest first, without frames
+}
 
-// Options finds the numbered choices at the bottom of a screen: the last run
-// of lines numbered 1, 2, 3... in order, at most 9.
-func Options(screen string) []Option {
-	var opts []Option
-	for _, line := range strings.Split(screen, "\n") {
+// Same reports whether two screens ask the same thing: the same choices under
+// the same lines. "1. Yes" reads the same under any question, so the choices
+// alone do not tell. A screen without choices is the same as nothing.
+func (p Prompt) Same(q Prompt) bool {
+	return len(p.Options) > 0 && slices.Equal(p.Options, q.Options) && slices.Equal(p.Above, q.Above)
+}
+
+const (
+	// maxBelow is how many lines of text may follow a menu: a wrapped last
+	// choice and a line of key hints. With more, the numbered list is
+	// something the agent wrote earlier and not what it asks now.
+	maxBelow = 3
+	// aboveLines is how many lines above the choices are kept as the question.
+	aboveLines = 6
+)
+
+// optionLine matches one choice: an optional cursor, a digit, the label.
+var optionLine = regexp.MustCompile(`^[\s│|]*(?:([❯›>▶→*])\s*)?([1-9])[.)]\s+(.+?)[\s│|]*$`)
+
+// bare returns a line without its frame and spacing. It is empty for a line
+// that only draws a frame.
+func bare(line string) string {
+	return strings.TrimFunc(line, func(r rune) bool {
+		return unicode.IsSpace(r) || r >= 0x2500 && r <= 0x257F || strings.ContainsRune("|+-=_", r)
+	})
+}
+
+// lastList finds the last run of lines numbered 1, 2, 3... in order, at most
+// 9. It returns the choices, the index of the first and the last of their
+// lines, and whether one of them carries a cursor.
+func lastList(lines []string) (opts []Option, first, last int, cursor bool) {
+	for i, line := range lines {
 		m := optionLine.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
-		n := m[1]
-		if n == "1" {
-			opts = opts[:0] // a new list starts; keep only the last one
-		} else if len(opts) == 0 || opts[len(opts)-1].Key != string(rune('0'+len(opts))) || n != string(rune('1'+len(opts))) {
+		n := m[2]
+		switch {
+		case n == "1":
+			opts, first, cursor = nil, i, false // a new list starts; keep only the last one
+		case len(opts) == 0 || n != string(rune('1'+len(opts))):
 			continue // not the next number of the current list
 		}
-		opts = append(opts, Option{Key: n, Label: n + " · " + strings.TrimSpace(m[2])})
+		opts = append(opts, Option{Key: n, Label: n + " · " + strings.TrimSpace(m[3])})
+		last, cursor = i, cursor || m[1] != ""
 	}
-	return opts
+	return opts, first, last, cursor
 }
 
+// ReadPrompt reads what a screen asks. A numbered list is a menu only when
+// it is the last thing on the screen: nothing but a frame may follow it, or,
+// when a cursor marks one of its lines, a few lines of hints. A list further
+// up is the agent's own text, and its numbers are not choices.
+func ReadPrompt(screen string) Prompt {
+	lines := strings.Split(screen, "\n")
+	opts, first, last, cursor := lastList(lines)
+	if len(opts) == 0 {
+		return Prompt{}
+	}
+	below := 0
+	for _, line := range lines[last+1:] {
+		if bare(line) != "" {
+			below++
+		}
+	}
+	if below > maxBelow || below > 0 && !cursor {
+		return Prompt{}
+	}
+	var above []string
+	for i := first - 1; i >= 0 && len(above) < aboveLines; i-- {
+		if b := bare(lines[i]); b != "" {
+			above = append(above, b)
+		}
+	}
+	return Prompt{Options: opts, Above: above}
+}
+
+// Options finds the numbered choices a screen offers, see ReadPrompt.
+func Options(screen string) []Option { return ReadPrompt(screen).Options }
+
+// Send sends a notification, see Post.
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
+	return t.Post(ctx, m, 0)
+}
+
+// postPlain sends a notification in the plain layout: HTML text with the
+// screen as it is. A finished turn arrives without a sound.
+func (t *Telegram) postPlain(ctx context.Context, m Message, answers bool, replyTo int64) (Sent, error) {
 	var rows [][]Button
-	if t.ReplyHint && m.Event == "blocked" {
+	if answers && m.Event == "blocked" {
 		rows = Buttons(m)
 	}
-	id, err := t.SendWithButtons(ctx, t.Text(m, t.ReplyHint), 0, rows)
+	text := t.Text(m, answers)
+	if t.ReplyHint && !answers && m.Event != "test" {
+		// Without this line, a message with no buttons looks like a bug.
+		text += "\n<i>" + html.EscapeString(RepliesOff(m.Address)) + "</i>"
+	}
+	id, err := t.sendPlain(ctx, text, replyTo, rows, m.Event == "done")
 	if err != nil {
 		return Sent{}, err
 	}

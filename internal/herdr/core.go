@@ -161,13 +161,20 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		t = &coreTerminal{Address: p.Terminal, Labels: map[string]string{}}
 		terms[p.Terminal] = t
 	}
-	switch p.Type {
+	t.update(p.Type, p.Data, obs)
+	return nil
+}
+
+// update takes a change of one terminal: its status, title or labels. Only a
+// new status is something to observe.
+func (t *coreTerminal) update(kind string, data json.RawMessage, obs Observer) {
+	switch kind {
 	case "status":
 		var d struct {
 			Status *coreStatus `json:"status"`
 		}
-		if json.Unmarshal(p.Data, &d) != nil {
-			return nil
+		if json.Unmarshal(data, &d) != nil {
+			return
 		}
 		t.Status = d.Status
 		obs(t.agent(), false)
@@ -175,26 +182,44 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		var d struct {
 			Title string `json:"title"`
 		}
-		if json.Unmarshal(p.Data, &d) == nil {
+		if json.Unmarshal(data, &d) == nil {
 			t.Title = d.Title
 		}
 	case "labels":
 		var d struct {
 			Labels map[string]string `json:"labels"`
 		}
-		if json.Unmarshal(p.Data, &d) == nil && d.Labels != nil {
+		if json.Unmarshal(data, &d) == nil && d.Labels != nil {
 			t.Labels = d.Labels
 		}
 	}
-	return nil
 }
 
+// Every hc call puts "--" before the address and what follows it. hc then
+// takes them as they are, however they begin: a reply of "-1" is text for
+// the agent, not a flag for hc.
+
 func (c *Core) Read(ctx context.Context, address string, lines int) (string, error) {
-	out, err := exec.CommandContext(ctx, c.bin(), "read", address, "--lines", strconv.Itoa(lines)).Output()
+	out, err := exec.CommandContext(ctx, c.bin(), "read", "--lines", strconv.Itoa(lines), "--", address).Output()
 	if err != nil {
 		return "", cmdErr("hc read", err)
 	}
-	return Tail(string(out), lines), nil
+	return Tail(withoutNote(string(out)), lines), nil
+}
+
+// hcNote starts a line that hc writes itself under a screen it read, such as
+// "[hc] only its screen: it is blocked; history is not scrolled in this state".
+const hcNote = "[hc] "
+
+// withoutNote returns what hc read without the note hc adds as its last
+// line. The same words further up belong to the screen and stay.
+func withoutNote(out string) string {
+	body := strings.TrimRight(out, " \t\r\n")
+	start := strings.LastIndexByte(body, '\n') + 1
+	if !strings.HasPrefix(body[start:], hcNote) {
+		return out
+	}
+	return body[:start]
 }
 
 // asPerson runs hc as a person at a keyboard would. Inside an hc terminal,
@@ -211,9 +236,9 @@ func (c *Core) asPerson(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 func (c *Core) Send(ctx context.Context, address, text string, blocked bool) error {
-	args := []string{"send", address, text}
+	args := []string{"send", "--", address, text}
 	if blocked {
-		args = []string{"send", "--force", address, text}
+		args = []string{"send", "--force", "--", address, text}
 	}
 	if out, err := c.asPerson(ctx, args...).CombinedOutput(); err != nil {
 		return cmdErr("hc send", withOutput(err, out))
@@ -222,7 +247,7 @@ func (c *Core) Send(ctx context.Context, address, text string, blocked bool) err
 }
 
 func (c *Core) Keys(ctx context.Context, address string, keys []string) error {
-	args := append([]string{"keys", address}, keys...)
+	args := append([]string{"keys", "--", address}, keys...)
 	if out, err := c.asPerson(ctx, args...).CombinedOutput(); err != nil {
 		return cmdErr("hc keys", withOutput(err, out))
 	}

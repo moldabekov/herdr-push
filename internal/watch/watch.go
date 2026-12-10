@@ -3,6 +3,7 @@ package watch
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -42,8 +43,18 @@ type Target struct {
 	Wants    func(event string) bool
 }
 
-// Sent is called after a delivery, so a reply can be matched to its agent.
-type SentFunc func(n notify.Notifier, s notify.Sent, a herdr.Agent)
+// Delivery is one notification that reached one service.
+type Delivery struct {
+	Notifier notify.Notifier
+	Sent     notify.Sent
+	Agent    herdr.Agent
+	Message  notify.Message // what was shown, with the screen as it was read
+	Rev      uint64         // the agent's revision when the event was seen
+}
+
+// SentFunc is called after a delivery, so a reply can be matched to the agent
+// and to the prompt the notification showed.
+type SentFunc func(d Delivery)
 
 // Watcher follows backends and notifies targets.
 type Watcher struct {
@@ -53,14 +64,23 @@ type Watcher struct {
 	Cooldown    time.Duration
 	MinWorking  time.Duration // a done turn shorter than this stays quiet
 	OnSent      SentFunc
-	Logf        func(format string, args ...any)
-	Now         func() time.Time
+	// OnChange is called whenever an agent is seen with another status than
+	// before, with the revision that names the new one. Losing a backend's
+	// stream is no such sight. The calls come from the goroutine that
+	// follows the stream, in the order the changes were seen, and the
+	// stream waits for each: it must return quickly.
+	OnChange func(a herdr.Agent, rev uint64)
+	Logf     func(format string, args ...any)
+	Now      func() time.Time
+	// sleep replaces the wait before a notification is sent again, in tests.
+	sleep func(ctx context.Context, d time.Duration) error
 
 	mu    sync.Mutex
 	state map[string]string    // agent key -> last state
 	last  map[string]time.Time // agent key + event -> last notification
 	seen  map[string]herdr.Agent
 	turn  map[string]time.Time // agent key -> when its current turn started
+	rev   map[string]uint64    // agent key -> revision, see Agent
 }
 
 func busy(state string) bool { return state == "working" || state == "blocked" }
@@ -80,12 +100,18 @@ func (w *Watcher) now() time.Time {
 	return time.Now()
 }
 
-// Agent returns the last known state of an agent.
-func (w *Watcher) Agent(key string) (herdr.Agent, bool) {
+// Agent returns the last known state of an agent and its revision.
+//
+// The revision names one status of that agent. It starts at 1 and changes
+// whenever the state, the kind or the message does, and whenever the watcher
+// loses the stream of the agent's backend: what happened until it is back is
+// unknown. Two prompts of one agent thus never share a revision, even when
+// both read "blocked".
+func (w *Watcher) Agent(key string) (herdr.Agent, uint64, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	a, ok := w.seen[key]
-	return a, ok
+	return a, w.rev[key], ok
 }
 
 // Agents returns every agent with a status.
@@ -101,15 +127,65 @@ func (w *Watcher) Agents() []herdr.Agent {
 	return out
 }
 
-// Observe records an agent's state and reports the event to notify, if any.
-func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (w *Watcher) init() {
 	if w.state == nil {
 		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
+		w.rev = map[string]uint64{}
 	}
+}
+
+// lost records that a backend's stream ended. Every agent of that backend
+// gets a new revision: until the stream is back nobody knows what they do,
+// so nothing made for what they asked before may answer what they ask then.
+//
+// A backend that only shows its agents again, as the herdr TUI does whenever
+// a pane opens or closes, has lost nothing and does not come here.
+func (w *Watcher) lost(backend string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.init()
+	for key, a := range w.seen {
+		if a.Source == backend {
+			w.rev[key]++
+		}
+	}
+}
+
+// newQuestion reports whether a blocked agent asks something else than it did.
+func newQuestion(old, cur herdr.Agent) bool {
+	return old.State == "blocked" && cur.State == "blocked" && (old.Kind != cur.Kind || old.Msg != cur.Msg)
+}
+
+// sameStatus reports whether two observations of an agent say the same thing.
+func sameStatus(old, cur herdr.Agent) bool {
+	return old.State == cur.State && old.Kind == cur.Kind && old.Msg == cur.Msg
+}
+
+// Observe records an agent's state and reports the event to notify, if any.
+func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
+	ev, _, _ := w.observe(a, initial)
+	return ev
+}
+
+// observe is Observe that also returns the agent's revision as of this
+// observation, and whether the observation changed it.
+func (w *Watcher) observe(a herdr.Agent, initial bool) (event string, rev uint64, changed bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.init()
+	key := a.Key()
+	before, known := w.seen[key]
+	if changed = !known || !sameStatus(before, a); changed {
+		w.rev[key]++
+	}
+	return w.event(a, initial), w.rev[key], changed
+}
+
+// event records the observation and decides what to tell. w.mu is held.
+func (w *Watcher) event(a herdr.Agent, initial bool) string {
 	key := a.Key()
 	prev, known := w.state[key]
+	before := w.seen[key]
 	w.state[key] = a.State
 	w.seen[key] = a
 	if !initial && busy(a.State) && !busy(prev) {
@@ -119,54 +195,206 @@ func (w *Watcher) Observe(a herdr.Agent, initial bool) string {
 	if !busy(a.State) {
 		delete(w.turn, key)
 	}
-	if initial || !known && a.State != "blocked" {
-		// A snapshot is not a change. An agent first seen mid-stream that is
-		// already blocked still waits for someone, so that one notifies.
+	// An agent seen for the first time is not a change: telling it would
+	// replay what is already on screen. One that already waits for someone
+	// is told all the same, at the start as well as later: nothing else
+	// would make its prompt answerable. A known agent is compared with what
+	// was known, in a snapshot too, so what happened while the stream was
+	// down is told.
+	if !known && a.State != "blocked" {
 		return ""
 	}
 	ev := Event(prev, a.State)
+	if ev == "" && newQuestion(before, a) {
+		ev = "blocked"
+	}
 	if ev == "" {
 		return ""
 	}
 	if ev == "done" && timed && w.now().Sub(started) < w.MinWorking {
 		return "" // a quick turn: the person likely saw the answer come
 	}
-	if t, ok := w.last[key+" "+ev]; ok && w.now().Sub(t) < w.Cooldown {
+	// Every prompt is a question nobody has answered yet, so the cooldown
+	// never holds one back. It quiets repeated done and error only.
+	if t, ok := w.last[key+" "+ev]; ok && ev != "blocked" && w.now().Sub(t) < w.Cooldown {
 		return ""
 	}
 	w.last[key+" "+ev] = w.now()
 	return ev
 }
 
-// Notify builds the message for an event and sends it to every target that
-// wants it.
-func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) {
-	m := notify.Message{
-		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
-		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
+// answers reports whether a target's messages about an agent can be answered.
+func answers(t Target, address string) bool {
+	an, ok := t.Notifier.(notify.Answerer)
+	return ok && an.Answers(address)
+}
+
+// fuller reports whether a target shows more of a screen than screen_lines.
+func fuller(t Target) bool {
+	f, ok := t.Notifier.(notify.Fuller)
+	return ok && f.Full()
+}
+
+// screens reads the agent's screen for an event, once, and cuts it for who
+// gets what.
+//
+// short is what screen_lines allows, and goes to every service. tall is more
+// of the same screen, for a service that can answer a prompt: the choices
+// must be on its message, or a person answers without having seen them. full
+// is the whole screen, for a service that lays a notification out for
+// reading. More than screen_lines is read only when a service that takes
+// this event needs it; otherwise tall is short and full is empty.
+func (w *Watcher) screens(ctx context.Context, b herdr.Backend, a herdr.Agent, event string) (short, tall, full string) {
+	lines := w.ScreenLines
+	if lines <= 0 || b == nil {
+		return "", "", ""
 	}
-	if w.ScreenLines > 0 && b != nil {
-		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if screen, err := b.Read(rctx, a.Address, w.ScreenLines); err == nil {
-			m.Screen = screen
-		}
-		cancel()
-	}
+	prompt, whole := lines, false
 	for _, t := range w.Targets {
 		if !t.Wants(event) {
 			continue
 		}
-		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		s, err := t.Notifier.Send(sctx, m)
-		cancel()
-		if err != nil {
-			w.logf("%s: %s %s: %v", t.Notifier.Name(), event, a.Key(), err)
+		if event == "blocked" && answers(t, a.Address) {
+			prompt = notify.PromptLines(lines)
+		}
+		whole = whole || fuller(t)
+	}
+	want := prompt
+	if whole {
+		want = max(want, notify.FullLines)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	screen, err := b.Read(rctx, a.Address, want)
+	if err != nil {
+		w.logf("%s: could not read the screen of %s: %v", b.Name(), a.Key(), err)
+		return "", "", ""
+	}
+	if whole {
+		full = screen
+	}
+	return notify.PromptScreen(a.App, screen, lines), notify.PromptScreen(a.App, screen, prompt), full
+}
+
+const (
+	// sendTimeout is the time one send to one service gets.
+	sendTimeout = 20 * time.Second
+	// maxRateWait is how much waiting, in all, a service may ask of one
+	// notification by refusing it for sending too much. Later than that the
+	// notification is of little use, and it is given up.
+	maxRateWait = 2 * time.Minute
+	// maxSends is how often one notification is handed to a service that
+	// keeps refusing it. The service may try more than once each time.
+	maxSends = 4
+	// unsentPause is the wait before a notification that never left the
+	// machine is sent again. It doubles with every try: a machine that just
+	// woke up, or changed networks, has no route for a few seconds.
+	unsentPause = 2 * time.Second
+)
+
+// Notify builds the message for an event and sends it to every target that
+// wants it. rev is the agent's revision when the event was seen.
+//
+// The targets are served side by side, so a service that is slow, or makes
+// a message wait, does not hold up the others. Notify returns when all are
+// done.
+func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, event string, rev uint64) {
+	m := notify.Message{
+		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
+		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
+	}
+	short, tall, full := w.screens(ctx, b, a, event)
+	var wg sync.WaitGroup
+	for _, t := range w.Targets {
+		if !t.Wants(event) {
 			continue
 		}
-		w.logf("%s: %s %s (%s)", t.Notifier.Name(), event, a.Key(), m.Where)
-		if w.OnSent != nil {
-			w.OnSent(t.Notifier, s, a)
+		mine := m // each service its own copy: the screen differs
+		mine.Screen = short
+		if event == "blocked" && answers(t, a.Address) {
+			mine.Screen = tall
 		}
+		if fuller(t) {
+			mine.Full = full
+		}
+		wg.Go(func() { w.deliver(ctx, t, mine, a, rev) })
+	}
+	wg.Wait()
+}
+
+// deliver sends m to one service. A send that failed is made again in two
+// cases only, see retry. A notification is given up when the waits add up to
+// more than maxRateWait, or after maxSends sends.
+func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a herdr.Agent, rev uint64) {
+	var wait, waited time.Duration
+	for try := 1; ; try++ {
+		sctx, cancel := context.WithTimeout(ctx, wait+sendTimeout)
+		s, err := t.Notifier.Send(sctx, m)
+		cancel()
+		if err == nil {
+			w.logf("%s: %s %s (%s)", t.Notifier.Name(), m.Event, a.Key(), m.Where)
+			if w.OnSent != nil {
+				w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
+			}
+			return
+		}
+		next, ok := retry(err, try)
+		if !ok || ctx.Err() != nil {
+			w.logf("%s: %s %s: %v", t.Notifier.Name(), m.Event, a.Key(), err)
+			return
+		}
+		wait = next.wait
+		waited += next.wait + next.pause
+		if try == maxSends || waited > maxRateWait {
+			w.logf("%s: gave up on %s %s after %d tries: %v", t.Notifier.Name(), m.Event, a.Key(), try, err)
+			return
+		}
+		w.logf("%s: %s %s: %v; sending it again then", t.Notifier.Name(), m.Event, a.Key(), err)
+		if w.rest(ctx, next.pause) != nil {
+			return // the watcher ended
+		}
+	}
+}
+
+// again is how a send that failed is made once more: after pause, and with
+// wait more time, in which the service holds the message until it may go.
+type again struct{ pause, wait time.Duration }
+
+// retry reports whether the send that failed with err, the try-th of its
+// notification, may be made again, and how.
+//
+// A service that refused the message for sending too much says how long: it
+// is asked again with that time on top, and waits itself. A message that
+// never left the machine goes again after a pause. After every other
+// failure the message may have arrived, and sending it again could show a
+// prompt twice.
+func retry(err error, try int) (again, bool) {
+	var refusal *notify.RateLimited
+	if errors.As(err, &refusal) {
+		return again{wait: max(refusal.After, 0)}, true
+	}
+	var unsent *notify.NotSent
+	if errors.As(err, &unsent) {
+		return again{pause: unsentPause << (try - 1)}, true
+	}
+	return again{}, false
+}
+
+// rest waits for d. It returns ctx's error if ctx ends first.
+func (w *Watcher) rest(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if w.sleep != nil {
+		return w.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -188,8 +416,12 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 	for ctx.Err() == nil {
 		started := w.now()
 		err := b.Watch(ctx, func(a herdr.Agent, initial bool) {
-			if ev := w.Observe(a, initial); ev != "" {
-				go w.Notify(ctx, b, a, ev)
+			ev, rev, changed := w.observe(a, initial)
+			if changed && w.OnChange != nil {
+				w.OnChange(a, rev)
+			}
+			if ev != "" {
+				go w.Notify(ctx, b, a, ev, rev)
 			}
 		})
 		if ctx.Err() != nil {
@@ -198,6 +430,7 @@ func (w *Watcher) follow(ctx context.Context, b herdr.Backend) {
 		if w.now().Sub(started) > time.Minute {
 			backoff = time.Second
 		}
+		w.lost(b.Name())
 		w.logf("%s: %v; reconnecting in %s", b.Name(), err, backoff)
 		select {
 		case <-ctx.Done():

@@ -3,6 +3,10 @@ package herdr
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -90,5 +94,211 @@ func TestCoreTypesAsAPersonNotAsTheTerminalItRunsIn(t *testing.T) {
 	}
 	if !strings.Contains(env, "HC_SCOPE=keep-me") {
 		t.Error("other hc settings must be kept")
+	}
+}
+
+// fakeHC stands in for the hc binary: a script that records the arguments of
+// each call. calls returns them, one slice per call.
+func fakeHC(t *testing.T) (bin string, calls func() [][]string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin = filepath.Join(t.TempDir(), "hc")
+	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.calls\"\nprintf '<end>\\n' >> \"$0.calls\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, func() [][]string {
+		raw, err := os.ReadFile(bin + ".calls")
+		if err != nil {
+			t.Fatalf("the stand-in hc was never called: %v", err)
+		}
+		var out [][]string
+		var cur []string
+		for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+			if line == "<end>" {
+				out, cur = append(out, cur), nil
+				continue
+			}
+			cur = append(cur, line)
+		}
+		return out
+	}
+}
+
+// What a person writes in Telegram is text for the agent. Without "--", hc
+// reads a leading dash as one of its own flags: "-1" fails as an unknown
+// argument, and "--wait" or "--json" changes what hc does.
+func TestCoreGivesHCWhatAPersonWroteAsTextNotAsFlags(t *testing.T) {
+	bin, calls := fakeHC(t)
+	c := &Core{HC: bin}
+	ctx := context.Background()
+	if err := c.Send(ctx, "t7", "-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(ctx, "t7", "--wait", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Keys(ctx, "vps/t3", []string{"--json", "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(ctx, "t7", 5); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"send", "--", "t7", "-1"},
+		{"send", "--force", "--", "t7", "--wait"},
+		{"keys", "--", "vps/t3", "--json", "enter"},
+		{"read", "--lines", "5", "--", "t7"},
+	}
+	if got := calls(); !reflect.DeepEqual(got, want) {
+		t.Errorf("hc was called with\n%q\nwant\n%q", got, want)
+	}
+}
+
+// When a terminal waits for an answer, hc ends what it read with a note of
+// its own. That is hc talking, not the agent's screen.
+func TestTheNoteHcAddsToABlockedScreenIsLeftOut(t *testing.T) {
+	const note = "[hc] only its screen: it is blocked; history is not scrolled in this state"
+	cases := []struct{ name, in, want string }{
+		{"a note at the end", "a\nb\n" + note + "\n", "a\nb\n"},
+		{"a note before the blank end of the screen", "a\n" + note + "\n\n  \n", "a\n"},
+		{"no note", "a\nb\n", "a\nb\n"},
+		{"the same words further up are the agent's", "a\n" + note + "\nb\n", "a\n" + note + "\nb\n"},
+		{"nothing", "", ""},
+	}
+	for _, c := range cases {
+		if got := withoutNote(c.in); got != c.want {
+			t.Errorf("%s: withoutNote(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestCoreReadsAScreenWithoutTheNoteOfHC(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	script := "#!/bin/sh\nprintf ' Do you want to proceed?\\n > 1. Yes\\n   2. No\\n[hc] only its screen: it is blocked; history is not scrolled in this state\\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&Core{HC: bin}).Read(context.Background(), "t7", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := " Do you want to proceed?\n > 1. Yes\n   2. No"; got != want {
+		t.Errorf("Read = %q, want %q", got, want)
+	}
+}
+
+// script writes a stand-in for hc that runs body, and returns its path.
+func script(t *testing.T, body string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in hc is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// When hc refuses, what it said is the error a person gets to read.
+func TestCoreSaysWhatHCSaidWhenItFails(t *testing.T) {
+	c := &Core{HC: script(t, `echo 'no terminal "t9"' >&2; exit 1`)}
+	ctx := context.Background()
+	if _, err := c.Read(ctx, "t9", 5); err == nil || err.Error() != `hc read: no terminal "t9"` {
+		t.Errorf("Read: %v", err)
+	}
+	for what, err := range map[string]error{
+		"hc keys": c.Keys(ctx, "t9", []string{"esc"}),
+		"hc send": c.Send(ctx, "t9", "hello", false),
+	} {
+		if err == nil || !strings.HasPrefix(err.Error(), what+": ") || !strings.HasSuffix(err.Error(), `no terminal "t9"`) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+func TestCoreSaysSoWhenHCCannotBeRun(t *testing.T) {
+	c := &Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}
+	if err := c.Keys(context.Background(), "t1", []string{"esc"}); err == nil || !strings.HasPrefix(err.Error(), "hc keys: ") {
+		t.Errorf("Keys: %v", err)
+	}
+	if _, err := c.Read(context.Background(), "t1", 5); err == nil || !strings.HasPrefix(err.Error(), "hc read: ") {
+		t.Errorf("Read: %v", err)
+	}
+}
+
+func TestCoreIsAvailableOnlyWhenItsServerAnswers(t *testing.T) {
+	ctx := context.Background()
+	if (&Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}).Available(ctx) {
+		t.Error("available without an hc")
+	}
+	if (&Core{HC: script(t, "exit 1")}).Available(ctx) {
+		t.Error("available although hc says its server is not running")
+	}
+	bin, calls := fakeHC(t)
+	if !(&Core{HC: bin}).Available(ctx) {
+		t.Error("not available although hc answers")
+	}
+	if got := calls(); len(got) != 1 || !reflect.DeepEqual(got[0], []string{"server", "status"}) {
+		t.Errorf("hc was asked %v, want server status", got)
+	}
+}
+
+func TestCoreWatchFollowsWhatHCPrints(t *testing.T) {
+	bin := script(t, `printf '%s\n' "$@" > "$0.args"; cat "$0.stream"`)
+	if err := os.WriteFile(bin+".stream", []byte(coreStream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []seen
+	err := (&Core{HC: bin}).Watch(context.Background(), func(a Agent, initial bool) { got = append(got, seen{a, initial}) })
+	if err == nil || !strings.Contains(err.Error(), "stream ended") {
+		t.Errorf("Watch ended with %v, want it to say the stream ended", err)
+	}
+	if len(got) < 3 || !got[0].initial || got[0].a.Address != "t1" || got[2].a.State != "blocked" {
+		t.Errorf("saw %+v", got)
+	}
+	if args, _ := os.ReadFile(bin + ".args"); string(args) != "events\n--json\n" {
+		t.Errorf("hc was started with %q", args)
+	}
+}
+
+func TestCoreWatchEndsWithItsContext(t *testing.T) {
+	bin := script(t, `cat "$0.stream"; exec sleep 30`)
+	snapshot, _, _ := strings.Cut(coreStream, "\n")
+	if err := os.WriteFile(bin+".stream", []byte(snapshot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := (&Core{HC: bin}).Watch(ctx, func(Agent, bool) { cancel() })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Watch ended with %v, want the context's error", err)
+	}
+}
+
+func TestCoreWatchSaysSoWhenHCCannotBeStarted(t *testing.T) {
+	err := (&Core{HC: filepath.Join(t.TempDir(), "no-such-hc")}).Watch(context.Background(), func(Agent, bool) {})
+	if err == nil {
+		t.Error("Watch of an hc that is not there returned no error")
+	}
+}
+
+func TestAnAgentIsNamedByItsAppAndKeyedByItsSource(t *testing.T) {
+	a := Agent{Source: "core", Address: "vps/t7"}
+	if a.Key() != "core/vps/t7" || a.Name() != "agent" {
+		t.Errorf("key %q, name %q", a.Key(), a.Name())
+	}
+	a.App = "claude-code"
+	if a.Name() != "claude-code" {
+		t.Errorf("name %q", a.Name())
+	}
+	if (&Core{}).Name() != "core" || (&TUI{}).Name() != "tui" {
+		t.Error("a backend's name is its source")
 	}
 }

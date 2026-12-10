@@ -215,6 +215,23 @@ func (t *TUI) watchOnce(ctx context.Context, obs Observer) error {
 	if err != nil {
 		return err
 	}
+	r, err := subscribe(conn, st)
+	if err != nil {
+		return err
+	}
+	// Reconcile with a fresh snapshot now that events are flowing.
+	if fresh, err := t.snapshot(ctx); err == nil {
+		st = fresh
+	}
+	for _, p := range st.panes {
+		obs(st.agent(p), true)
+	}
+	return t.follow(r, st, obs)
+}
+
+// subscribe asks for the events of the panes in st, and returns the reader
+// the events then come from.
+func subscribe(conn net.Conn, st *tuiState) (*bufio.Reader, error) {
 	ids := make([]string, 0, len(st.panes))
 	for id := range st.panes {
 		ids = append(ids, id)
@@ -226,31 +243,24 @@ func (t *TUI) watchOnce(ctx context.Context, obs Observer) error {
 	}
 	req, _ := json.Marshal(map[string]any{"id": "hp_sub", "method": "events.subscribe", "params": map[string]any{"subscriptions": subs}})
 	if _, err := conn.Write(append(req, '\n')); err != nil {
-		return err
+		return nil, err
 	}
 	r := bufio.NewReaderSize(conn, 1<<20)
 	ack, err := r.ReadBytes('\n')
 	if err != nil {
-		return fmt.Errorf("events.subscribe: %w", err)
+		return nil, fmt.Errorf("events.subscribe: %w", err)
 	}
 	var resp tuiResponse
 	if err := json.Unmarshal(ack, &resp); err != nil {
-		return fmt.Errorf("events.subscribe: %w", err)
+		return nil, fmt.Errorf("events.subscribe: %w", err)
 	}
 	if resp.Error != nil {
 		if resp.Error.Code == "not_found" { // a pane closed between snapshot and subscribe
-			return errPanesChanged
+			return nil, errPanesChanged
 		}
-		return fmt.Errorf("events.subscribe: %s: %s", resp.Error.Code, resp.Error.Message)
+		return nil, fmt.Errorf("events.subscribe: %s: %s", resp.Error.Code, resp.Error.Message)
 	}
-	// Reconcile with a fresh snapshot now that events are flowing.
-	if fresh, err := t.snapshot(ctx); err == nil {
-		st = fresh
-	}
-	for _, p := range st.panes {
-		obs(st.agent(p), true)
-	}
-	return t.follow(r, st, obs)
+	return r, nil
 }
 
 func (t *TUI) follow(r *bufio.Reader, st *tuiState, obs Observer) error {
@@ -273,46 +283,54 @@ func (t *TUI) follow(r *bufio.Reader, st *tuiState, obs Observer) error {
 		if msg.Error != nil {
 			return fmt.Errorf("herdr events: %s: %s", msg.Error.Code, msg.Error.Message)
 		}
-		event := strings.ReplaceAll(msg.Event, ".", "_")
-		switch event {
-		case "pane_agent_status_changed":
-			var p tuiAgent
-			if json.Unmarshal(msg.Data, &p) != nil || p.PaneID == "" {
-				continue
-			}
-			if old, ok := st.panes[p.PaneID]; ok && p.TabID == "" {
-				p.TabID = old.TabID
-			}
-			st.panes[p.PaneID] = p
-			obs(st.agent(p), false)
-		case "pane_updated":
-			var d struct {
-				Pane tuiAgent `json:"pane"`
-			}
-			if json.Unmarshal(msg.Data, &d) == nil && d.Pane.PaneID != "" {
-				old := st.panes[d.Pane.PaneID]
-				if d.Pane.Title != nil || d.Pane.TerminalTitleStripped != nil {
-					old.Title, old.TerminalTitleStripped = d.Pane.Title, d.Pane.TerminalTitleStripped
-				}
-				if d.Pane.TabID != "" {
-					old.TabID, old.WorkspaceID, old.PaneID = d.Pane.TabID, d.Pane.WorkspaceID, d.Pane.PaneID
-				}
-				st.panes[d.Pane.PaneID] = old
-			}
-		case "pane_created", "pane_closed":
-			var d struct {
-				PaneID string `json:"pane_id"`
-			}
-			_ = json.Unmarshal(msg.Data, &d)
-			if event == "pane_closed" {
-				if p, ok := st.panes[d.PaneID]; ok {
-					p.AgentStatus = ""
-					obs(st.agent(p), false)
-				}
-			}
-			return errPanesChanged
+		if err := st.apply(strings.ReplaceAll(msg.Event, ".", "_"), msg.Data, obs); err != nil {
+			return err
 		}
 	}
+}
+
+// apply takes one event of the stream. It returns errPanesChanged when the
+// set of panes is another now: the subscription names each pane.
+func (st *tuiState) apply(event string, data json.RawMessage, obs Observer) error {
+	switch event {
+	case "pane_agent_status_changed":
+		var p tuiAgent
+		if json.Unmarshal(data, &p) != nil || p.PaneID == "" {
+			return nil
+		}
+		if old, ok := st.panes[p.PaneID]; ok && p.TabID == "" {
+			p.TabID = old.TabID
+		}
+		st.panes[p.PaneID] = p
+		obs(st.agent(p), false)
+	case "pane_updated":
+		var d struct {
+			Pane tuiAgent `json:"pane"`
+		}
+		if json.Unmarshal(data, &d) == nil && d.Pane.PaneID != "" {
+			old := st.panes[d.Pane.PaneID]
+			if d.Pane.Title != nil || d.Pane.TerminalTitleStripped != nil {
+				old.Title, old.TerminalTitleStripped = d.Pane.Title, d.Pane.TerminalTitleStripped
+			}
+			if d.Pane.TabID != "" {
+				old.TabID, old.WorkspaceID, old.PaneID = d.Pane.TabID, d.Pane.WorkspaceID, d.Pane.PaneID
+			}
+			st.panes[d.Pane.PaneID] = old
+		}
+	case "pane_created", "pane_closed":
+		var d struct {
+			PaneID string `json:"pane_id"`
+		}
+		_ = json.Unmarshal(data, &d)
+		if event == "pane_closed" {
+			if p, ok := st.panes[d.PaneID]; ok {
+				p.AgentStatus = ""
+				obs(st.agent(p), false)
+			}
+		}
+		return errPanesChanged
+	}
+	return nil
 }
 
 func (t *TUI) Read(ctx context.Context, address string, lines int) (string, error) {

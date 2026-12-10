@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yatping/herdr-push/internal/notify"
 )
 
 func write(t *testing.T, content string) string {
@@ -73,5 +75,131 @@ func TestTheSampleLoadsOnceAServiceIsUncommented(t *testing.T) {
 	}
 	if len(c.Notify) != 1 || c.Notify[0].Type != "discord" {
 		t.Errorf("notify = %+v", c.Notify)
+	}
+}
+
+const telegramReply = "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nreply = true\n"
+
+// Replies are a keyboard for the person's machines. In a group the chat id
+// lets everyone in, so the config must name who may answer.
+func TestRepliesInAGroupNeedAListOfUsers(t *testing.T) {
+	if _, err := Load(write(t, telegramReply+"chat_id = \"-100500\"\n")); err == nil || !strings.Contains(err.Error(), "allowed_users") {
+		t.Errorf("a group chat without allowed_users: err = %v", err)
+	}
+	if _, err := Load(write(t, telegramReply+"chat_id = \"@mychannel\"\n")); err == nil || !strings.Contains(err.Error(), "allowed_users") {
+		t.Errorf("a chat named by username without allowed_users: err = %v", err)
+	}
+	c, err := Load(write(t, telegramReply+"chat_id = \"-100500\"\nallowed_users = [\"42\", \"43\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Notify[0].Users; len(got) != 2 || got[0] != 42 || got[1] != 43 {
+		t.Errorf("users = %v, want 42 and 43", got)
+	}
+	// A private chat needs no list: its id is the one person's id.
+	if _, err := Load(write(t, telegramReply+"chat_id = \"123\"\n")); err != nil {
+		t.Errorf("a private chat: %v", err)
+	}
+}
+
+func TestAllowedUsersMistakesAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"is not a Telegram user id": telegramReply + "chat_id = \"123\"\nallowed_users = [\"alice\"]\n",
+		"needs reply = true":        "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nallowed_users = [\"42\"]\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}
+
+// A Telegram account that can answer is a keyboard for every machine herdr
+// reaches. Unless told otherwise, that is this machine only.
+func TestRepliesActOnThisMachineUnlessOthersAreListed(t *testing.T) {
+	c, err := Load(write(t, telegramReply+"chat_id = \"123\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := c.Notify[0].Notifier().(*notify.Telegram)
+	if !bot.Answers("t7") || bot.Answers("prod/t3") {
+		t.Errorf("by default: answers t7 = %v, prod/t3 = %v; want this machine only", bot.Answers("t7"), bot.Answers("prod/t3"))
+	}
+	c, err = Load(write(t, telegramReply+"chat_id = \"123\"\nreply_machines = [\"staging\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot = c.Notify[0].Notifier().(*notify.Telegram)
+	if bot.Answers("t7") || !bot.Answers("staging/t3") || bot.Answers("prod/t3") {
+		t.Errorf("with reply_machines = [staging]: t7 = %v, staging/t3 = %v, prod/t3 = %v", bot.Answers("t7"), bot.Answers("staging/t3"), bot.Answers("prod/t3"))
+	}
+	// Without reply = true nothing answers anywhere.
+	c, err = Load(write(t, "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bot = c.Notify[0].Notifier().(*notify.Telegram); bot.Answers("t7") {
+		t.Error("a bot without reply = true answers")
+	}
+}
+
+func TestReplyMachinesMistakesAreRejected(t *testing.T) {
+	private := telegramReply + "chat_id = \"123\"\n"
+	cases := map[string]string{
+		"needs reply = true":      "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nreply_machines = [\"local\"]\n",
+		"reply_machines is empty": private + "reply_machines = []\n",
+		"is not a machine name":   private + "reply_machines = [\"vps/t3\"]\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+	if _, err := Load(write(t, private+"reply_machines = [\"*\"]\n")); err != nil {
+		t.Errorf("reply_machines = [\"*\"]: %v", err)
+	}
+}
+
+func TestTheSampleNamesTheSettingsThatDecideWhoMayAnswer(t *testing.T) {
+	for _, key := range []string{"# reply = false", "# reply_machines = [\"local\"]", "# allowed_users = ["} {
+		if !strings.Contains(Sample, key) {
+			t.Errorf("the sample config does not mention %q", key)
+		}
+	}
+}
+
+// A Telegram notification is laid out for reading unless the plain one is
+// asked for: the way out when an app shows the rich layout badly.
+func TestTheTelegramLayoutIsRichUnlessPlainIsAsked(t *testing.T) {
+	telegram := "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\n"
+	for layout, plain := range map[string]bool{"": false, "layout = \"rich\"\n": false, "layout = \"plain\"\n": true} {
+		c, err := Load(write(t, telegram+layout))
+		if err != nil {
+			t.Fatalf("%q: %v", layout, err)
+		}
+		bot := c.Notify[0].Notifier().(*notify.Telegram)
+		if bot.Plain != plain || bot.Full() == plain {
+			t.Errorf("%q: plain = %v, takes the whole screen = %v", layout, bot.Plain, bot.Full())
+		}
+	}
+}
+
+func TestLayoutMistakesAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"is not rich or plain":        "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nlayout = \"fancy\"\n",
+		"layout is only for telegram": "[[notify]]\ntype = \"slack\"\nurl = \"x\"\nlayout = \"plain\"\n",
+	}
+	for want, content := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}
+
+func TestTheSampleSaysWhatTelegramGetsOfAScreen(t *testing.T) {
+	for _, words := range []string{"# layout = \"rich\"", "a picture of its screen", "more than screen_lines"} {
+		if !strings.Contains(Sample, words) {
+			t.Errorf("the sample config does not mention %q", words)
+		}
 	}
 }
