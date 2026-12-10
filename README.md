@@ -265,12 +265,12 @@ reply = true
 layout = "topics"
 ```
 
-A topic is named after its terminal, for example `⚠️ api / 1 (t7) · claude-code @mbp`:
+A topic is named after its terminal, for example `⚠️ api / 1 · claude-code @mbp`:
 
 - a mark for what its agent tells: ⚠️ it waits for you, ❌ an error, ⏳ at work, ✅ a finished turn. An agent that idles has no mark, and neither has a terminal without an agent.
-- the space and the tab, and the address of the terminal
+- the space and the tab. While two terminals would read alike, say two panes of one tab that run the same program, each also has its address: `api / 1 (t7) · zsh @mbp`. A terminal of which herdr knows no place has its address there.
 - the agent, or else the program that runs in front, by the name herdr gives it. That name is the system's: Claude Code that herdr does not know as an agent is named by its version number.
-- the machine: its host name up to the first dot. A terminal on another machine has the name herdr gives that machine, and its address stands without it: `vps/t3` reads `ops / 1 (t3) · bash @vps`.
+- the machine: its host name up to the first dot. A terminal on another machine has the name herdr gives that machine: a tab on `vps` reads `ops / 1 · bash @vps`.
 
 The name follows the terminal. It changes once the terminal has read the same way for three seconds, so a quick command in a shell renames nothing, and a topic is renamed once in ten seconds at most.
 
@@ -292,7 +292,7 @@ Not every terminal gets a topic:
 - A terminal that herdr gives no creation time gets none, and the log says so: it could not be told from the next terminal at its address.
 - The herdr TUI does not say which terminals there are. With the TUI alone, topics are off and the log says so.
 
-Topics are made one second apart, in the order of their places: a window with 30 terminals has its topics after half a minute. When Telegram refuses a call because the bot asks too much, herdr-push waits as long as Telegram says. After any other failure it tries again, first after two seconds, then after longer, a minute at most. Messages do not wait for topics.
+Topics are made one second apart, in the order of their places: a window with 30 terminals has its topics after half a minute. Renames are a second apart too. When Telegram refuses a call because the bot asks too much, herdr-push waits as long as Telegram says. After any other failure it tries again, first after two seconds, then after longer, a minute at most. Messages do not wait for topics.
 
 **The way back.** Give the service another layout, or stop herdr-push, then run:
 

@@ -32,6 +32,9 @@ const (
 	// createEvery is the least time between two creations, so that a start
 	// with many terminals does not run into Telegram's limits.
 	createEvery = time.Second
+	// renameApart is the least time between two renames, of whichever
+	// topics: a start that names topics another way renames every one.
+	renameApart = time.Second
 	// After a call that failed nothing is asked of Telegram for retryFirst,
 	// and for twice as long after each failure that follows, up to retryMost.
 	retryFirst = 2 * time.Second
@@ -70,6 +73,7 @@ type Keeper struct {
 	have    map[string]Topic          // by ID: the topics there are
 	ended   map[string]bool           // by ID: terminals that have ended
 	renamed map[string]time.Time      // by ID: when the topic was last renamed
+	renames time.Time                 // when a topic, whichever, was last renamed
 	since   map[string]time.Time      // by ID: since when the terminal reads as it does now
 	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
 	warned  map[string]bool           // terminal keys and IDs a warning was logged for
@@ -229,7 +233,7 @@ func (k *Keeper) see(t herdr.Terminal) {
 		}
 		return
 	}
-	if old, followed := k.terms[id]; !followed || Name(old, k.Host) != Name(t, k.Host) {
+	if old, followed := k.terms[id]; !followed || Name(old, k.Host, true) != Name(t, k.Host, true) {
 		k.since[id] = k.now()
 	}
 	k.at[key] = id
@@ -463,7 +467,20 @@ func (k *Keeper) creation(now time.Time) (*job, time.Duration) {
 	first := slices.MinFunc(without, func(a, b herdr.Terminal) int {
 		return cmp.Or(cmp.Compare(a.Where, b.Where), cmp.Compare(a.Address, b.Address), cmp.Compare(a.Created, b.Created))
 	})
-	return &job{kind: jobCreate, id: first.ID(), name: Name(first, k.Host)}, 0
+	return &job{kind: jobCreate, id: first.ID(), name: k.name(first)}, 0
+}
+
+// name returns the name for a terminal's topic. Its address is part of it
+// only while another terminal that is followed would read the same without.
+// One that has ended counts until its topic is gone. k.mu is held.
+func (k *Keeper) name(t herdr.Terminal) string {
+	twin := Twin(t, k.Host)
+	for other, o := range k.terms {
+		if other != t.ID() && Twin(o, k.Host) == twin {
+			return Name(t, k.Host, true)
+		}
+	}
+	return Name(t, k.Host, false)
 }
 
 // rename returns the rename of a topic whose terminal reads differently by
@@ -476,7 +493,7 @@ func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
 		topic, has := k.have[id]
 		// The topic of an ended terminal is not renamed either: its deletion
 		// comes first, and when Telegram refused that, the topic waits.
-		if !has || topic.Name == Name(t, k.Host) {
+		if !has || topic.Name == k.name(t) {
 			continue
 		}
 		left := max(renameEvery-now.Sub(k.renamed[id]), settleFor-now.Sub(k.since[id]), k.refused[id].Sub(now))
@@ -489,8 +506,11 @@ func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
 	if len(due) == 0 {
 		return nil, soonest
 	}
+	if left := renameApart - now.Sub(k.renames); left > 0 {
+		return nil, left
+	}
 	id := slices.Min(due)
-	return &job{kind: jobRename, id: id, thread: k.have[id].Thread, name: Name(k.terms[id], k.Host)}, 0
+	return &job{kind: jobRename, id: id, thread: k.have[id].Thread, name: k.name(k.terms[id])}, 0
 }
 
 // done records what became of a job. k.mu is held.
@@ -546,7 +566,7 @@ func (k *Keeper) succeeded(j *job, now time.Time) {
 		t := k.have[j.id]
 		t.Name = j.name
 		k.have[j.id] = t
-		k.renamed[j.id] = now
+		k.renamed[j.id], k.renames = now, now
 	}
 }
 

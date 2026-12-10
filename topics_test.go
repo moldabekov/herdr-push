@@ -174,8 +174,8 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	}
 	want := []string{
 		"getMe", "setMySettings",
-		"createForumTopic api / 1 (t1) · zsh @" + shortHost(os.Hostname()),
-		"createForumTopic ops / 1 (t3) · bash @vps",
+		"createForumTopic api / 1 · zsh @" + shortHost(os.Hostname()),
+		"createForumTopic ops / 1 · bash @vps",
 		fmt.Sprintf("deleteForumTopic %d", firstThread),
 	}
 	if got := g.api.asked(); !slices.Equal(got, want) {
@@ -190,7 +190,7 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	left := []topics.Topic{{ID: "core/vps/t3@1765000000003", Thread: firstThread + 1, Name: "ops / 1 (t3) · bash @vps"}}
+	left := []topics.Topic{{ID: "core/vps/t3@1765000000003", Thread: firstThread + 1, Name: "ops / 1 · bash @vps"}}
 	if !slices.Equal(state.Topics, left) || len(state.Before) != 3 {
 		t.Errorf("the state file holds %+v, want the topic of the tab on the other machine and what the three settings were before", state)
 	}
