@@ -117,6 +117,7 @@ reply = true                    # optional, see "Reply from Telegram"
 # reply_machines = ["local"]    # where a reply may act; this machine unless you list others
 # allowed_users = ["123456789"] # needed when chat_id is a group
 # layout = "plain"              # text and the screen as it is, see below
+# layout = "topics"             # a topic for every terminal, see "Topics"
 ```
 
 #### What a notification shows
@@ -251,6 +252,54 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 - **Text and keys to an agent that does not wait.** The checks above are for an agent that waits. For one that does not, by what herdr-push knows, a reply is typed and `/keys` are pressed without them. If the agent started to ask something a moment ago, `hc send` still refuses the text, because it is never forced. `/keys` has no such safeguard, and neither has text through the herdr TUI: both can land in that new prompt.
 - **A reported failure can still land.** herdr-push gives `hc` 15 seconds; `hc send` may hold text longer than that for a draft in the terminal. If a reply says it failed, look before you send it again.
 
+## Topics
+
+With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split.
+
+```toml
+[[notify]]
+type = "telegram"
+token = "${TELEGRAM_BOT_TOKEN}"
+chat_id = "123456789"   # the chat you have with the bot
+reply = true
+layout = "topics"
+```
+
+A topic is named after its terminal, for example `⚠️ api / 1 (t7) · claude-code @mbp`:
+
+- a mark for what its agent tells: ⚠️ it waits for you, ❌ an error, ⏳ at work, ✅ a finished turn. An agent that idles has no mark, and neither has a terminal without an agent.
+- the space and the tab, and the address of the terminal
+- the agent, or else the program that runs in front
+- the machine: its host name up to the first dot
+
+The name follows the terminal. It changes once the terminal has read the same way for three seconds, so a quick command in a shell renames nothing, and a topic is renamed once in ten seconds at most.
+
+**This is the first step: it keeps the topics, and no more.** Notifications arrive as in the rich layout, outside the topics, and you answer them there. Notifications in the topic of their terminal, answers from inside a topic and starting an agent in a shell are the next steps.
+
+What it does to your chat and your bot:
+
+- **It changes settings of the bot.** When it starts, herdr-push turns on what is off of these three: topics in the chat with the bot (`has_topics_enabled`), the list of topics at the side (`has_topic_sidebar`), and your right to make and delete topics there (`allows_users_to_create_topics`). You need the last one to delete a topic that herdr-push has lost track of. It turns nothing off, and it remembers what it turned on.
+- **It deletes topics, with every message in them.** That cannot be undone. A topic goes when its terminal has ended: herdr said that it finished or was removed, a list of all terminals came without it, or another terminal has its address. A lost connection to herdr deletes nothing.
+- **It remembers its topics in a file:** `~/.local/state/herdr-push/topics-<bot id>-<chat id>.json`, or under `$XDG_STATE_HOME`, readable by you alone. Telegram cannot list the topics of a chat, so this file is all herdr-push knows of them. Without it, herdr-push makes every topic again, and the earlier ones stay until you delete them by hand.
+- **A topic that you delete** is made again when its terminal next changes its name. **A topic that you make** belongs to no terminal, and herdr-push leaves it alone.
+
+Not every terminal gets a topic:
+
+- A terminal that an agent started for a job (`hc run`) has no tab in the window, and gets none.
+- Terminals on other machines get none yet. Whether herdr still lists them when the link to their machine drops is not known, and a dropped link must not delete topics.
+- A terminal that herdr gives no creation time gets none, and the log says so: it could not be told from the next terminal at its address.
+- The herdr TUI does not say which terminals there are. With the TUI alone, topics are off and the log says so.
+
+Topics are made one second apart, in the order of their places: a window with 30 terminals has its topics after half a minute. When Telegram refuses a call because the bot asks too much, herdr-push waits as long as Telegram says. After any other failure it tries again, first after two seconds, then after longer, a minute at most. Messages do not wait for topics.
+
+**The way back.** Give the service another layout, or stop herdr-push, then run:
+
+```sh
+herdr-push topics clear
+```
+
+It deletes every topic herdr-push remembers, with its messages, turns off those settings of the bot that herdr-push turned on, and removes the file. A setting that was on before stays on. When a topic cannot be deleted, it stops there and leaves the settings as they are; run it again later. Do not run it next to a herdr-push that keeps topics for the same chat: that one would make them again.
+
 ## Keep it running
 
 **macOS (launchd).** Save this as `~/Library/LaunchAgents/dev.herdr-push.plist`, then run `launchctl load ~/Library/LaunchAgents/dev.herdr-push.plist`:
@@ -293,6 +342,8 @@ WantedBy=default.target
 - **herdr TUI:** herdr-push talks to the server socket (`~/.config/herdr/herdr.sock`, `HERDR_SESSION` or `HERDR_SOCKET_PATH`).
   - It subscribes to `pane.created` and `pane.closed`, plus `pane.agent_status_changed` for every pane. A status subscription names one pane, so it subscribes again when panes come and go, and reconciles with `session.snapshot`.
   - Replies use `pane.send_input` and `pane.send_keys`.
+
+- **Topics:** the same stream of `hc events --json` says which terminals there are, what runs in front of each and when one ends. herdr-push keeps the topics with the Bot API calls `createForumTopic`, `editForumTopic` and `deleteForumTopic`, and reads and sets the bot's own settings with `getMe` and `setMySettings`.
 
 Remote machines that herdr-core manages show up like local ones, with addresses such as `vps/t7`.
 

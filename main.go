@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -39,41 +40,83 @@ func versionString() string {
 const usage = `herdr-push: herdr agent notifications for Telegram, Discord, Slack, ntfy, Bark and webhooks
 
 Usage:
-  herdr-push init        write a starter config (` + "`~/.config/herdr-push/config.toml`" + `)
-  herdr-push test        send a test notification to every service
-  herdr-push watch       follow herdr and notify (the default)
+  herdr-push init          write a starter config (` + "`~/.config/herdr-push/config.toml`" + `)
+  herdr-push test          send a test notification to every service
+  herdr-push watch         follow herdr and notify (the default)
+  herdr-push topics clear  delete the Telegram topics herdr-push made, with their
+                           messages, and turn off what it turned on of the bot
   herdr-push version
 
 Flags:
-  -config <path>         config file (default: ~/.config/herdr-push/config.toml)
+  -config <path>           config file (default: ~/.config/herdr-push/config.toml)
 `
+
+// invocation is a command line, read.
+type invocation struct {
+	cmd    string // watch unless another is named
+	sub    string // the command of a command: the clear of `topics clear`
+	config string // the path of the config file
+}
+
+// parse reads a command line: a command, for topics its own command, then
+// flags. A word that nothing takes is an error. Left alone it hides a
+// mistake: flags are read up to the first word, so `-config x test` would
+// watch, and `topics clear -config x` would clear what the default config
+// names.
+func parse(args []string) (invocation, error) {
+	in := invocation{cmd: "watch"}
+	word := func() string {
+		if len(args) == 0 || args[0] == "" || args[0][0] == '-' {
+			return ""
+		}
+		w := args[0]
+		args = args[1:]
+		return w
+	}
+	if w := word(); w != "" {
+		in.cmd = w
+	}
+	if in.cmd == "topics" {
+		in.sub = word()
+	}
+	fl := flag.NewFlagSet("herdr-push", flag.ContinueOnError)
+	fl.SetOutput(io.Discard) // main says what went wrong
+	fl.StringVar(&in.config, "config", config.DefaultPath(), "config file")
+	if err := fl.Parse(args); err != nil {
+		return in, err
+	}
+	if fl.NArg() > 0 {
+		return in, fmt.Errorf("unexpected argument %q (flags follow the command)", fl.Arg(0))
+	}
+	return in, nil
+}
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	fl := flag.NewFlagSet("herdr-push", flag.ExitOnError)
-	fl.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	cfgPath := fl.String("config", config.DefaultPath(), "config file")
-	args := os.Args[1:]
-	cmd := "watch"
-	if len(args) > 0 && args[0] != "" && args[0][0] != '-' {
-		cmd, args = args[0], args[1:]
+	in, err := parse(os.Args[1:])
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(os.Stderr, usage)
+		return
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "herdr-push: %v\n\n%s", err, usage)
+		os.Exit(2)
 	}
-	_ = fl.Parse(args)
-
-	var err error
-	switch cmd {
+	switch in.cmd {
 	case "init":
-		err = initConfig(*cfgPath)
+		err = initConfig(in.config)
 	case "test":
-		err = test(*cfgPath)
+		err = test(in.config)
 	case "watch":
-		err = run(*cfgPath)
+		err = run(in.config)
+	case "topics":
+		err = topicsCmd(in.config, in.sub)
 	case "version", "--version":
 		fmt.Println("herdr-push", versionString())
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", in.cmd, usage)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -148,6 +191,22 @@ func backends(ctx context.Context, c *config.Config) ([]herdr.Backend, error) {
 	return out, nil
 }
 
+// answering returns the reply side of a Telegram service that answers
+// agents, and lets the watcher tell it what was sent and what changed.
+func answering(n config.Notify, bot *notify.Telegram, w *watch.Watcher, byName map[string]herdr.Backend, screenLines int) *reply.Telegram {
+	r := &reply.Telegram{
+		Bot:          bot,
+		Watcher:      w,
+		Backends:     byName,
+		AllowedUsers: n.Users,
+		ScreenLines:  screenLines,
+		Logf:         log.Printf,
+	}
+	w.OnSent = r.Delivered
+	w.OnChange = r.Changed
+	return r
+}
+
 func run(path string) error {
 	c, err := load(path)
 	if err != nil {
@@ -178,16 +237,10 @@ func run(path string) error {
 		nt := n.Notifier()
 		w.Targets = append(w.Targets, watch.Target{Notifier: nt, Wants: func(ev string) bool { return n.Wants(ev, c.On) }})
 		if n.Reply {
-			replies = &reply.Telegram{
-				Bot:          nt.(*notify.Telegram),
-				Watcher:      w,
-				Backends:     byName,
-				AllowedUsers: n.Users,
-				ScreenLines:  *c.ScreenLines,
-				Logf:         log.Printf,
-			}
-			w.OnSent = replies.Delivered
-			w.OnChange = replies.Changed
+			replies = answering(n, nt.(*notify.Telegram), w, byName, *c.ScreenLines)
+		}
+		if n.Topics() {
+			startTopics(ctx, n, nt.(*notify.Telegram), bs)
 		}
 	}
 	if replies != nil {
