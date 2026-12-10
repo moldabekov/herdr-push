@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	chose1   = "<h3>✓ api / 1 (t7) · claude-code: you chose 1 · Yes</h3>"
+	// What was chosen stands at the end of a message, not in its heading.
+	chose1   = "<p>✓ You chose 1 · Yes</p>"
 	fromHere = "<h3>✓ api / 1 (t7) · claude-code: answered from here</h3>"
 	gone     = "<h3>◽ api / 1 (t7) · claude-code: no longer asked</h3>"
 )
@@ -37,8 +38,8 @@ func TestAPromptAnsweredFromTelegramSaysWhatWasChosen(t *testing.T) {
 		t.Fatalf("keys = %q", keys)
 	}
 	e := g.bot.edits()
-	if len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
-		t.Fatalf("edits = %+v, want the prompt's heading to say what was chosen", e)
+	if len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
+		t.Fatalf("edits = %+v, want the prompt to say at its end what was chosen", e)
 	}
 	if !strings.Contains(e[0].html, "<p><b>Do you want to proceed?</b></p>") || !e[0].media {
 		t.Errorf("the rest of the message must stay, picture and all: %+v", e[0])
@@ -69,7 +70,7 @@ func TestEscSaysEsc(t *testing.T) {
 	g := newRichRig(t)
 	note := g.asks(askLs)
 	g.do(tap(1, 123, "key:esc", note))
-	if e := g.bot.edits(); len(e) != 1 || !strings.HasPrefix(e[0].html, "<h3>✓ api / 1 (t7) · claude-code: you pressed Esc</h3>") {
+	if e := g.bot.edits(); len(e) != 1 || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, "<p>✓ You pressed Esc</p>") {
 		t.Errorf("edits = %+v", e)
 	}
 }
@@ -118,7 +119,7 @@ func TestATypedChoiceMarksThePromptAndKeepsItsConfirmation(t *testing.T) {
 	if _, keys := g.backend.typed(); keys != "t7: 1" {
 		t.Fatalf("keys = %q", keys)
 	}
-	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
+	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
 		t.Errorf("edits = %+v", e)
 	}
 	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 (t7) · claude-code" {
@@ -220,7 +221,7 @@ func TestAChangeDuringAnAnswerDoesNotOverwriteWhatWasChosen(t *testing.T) {
 	g.backend.onKeys = func() { g.becomes("working") }
 	g.do(tap(1, 123, "key:1", note))
 	g.r.bg.Wait()
-	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
+	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
 		t.Errorf("edits = %+v, want only what was chosen", e)
 	}
 }
@@ -268,7 +269,7 @@ func TestReadShowsTheRichLayout(t *testing.T) {
 	}
 	// Two headings changed: the notification's, when Read took its place,
 	// and the new message's, when it was answered.
-	if h := headings(g); len(g.bot.edits()) != 2 || h[note] != seeNewer || h[fresh] != chose1 {
+	if h := headings(g); len(g.bot.edits()) != 2 || h[note] != seeNewer || h[fresh] != fromHere || !strings.HasSuffix(lastEdit(g, fresh), chose1) {
 		t.Errorf("headings = %+v after %d edits", h, len(g.bot.edits()))
 	}
 }
@@ -768,7 +769,7 @@ func TestATapIsToldWithTheFinishedTurn(t *testing.T) {
 		t.Fatalf("the finished turn came as message %d, want it in message %d", id, note)
 	}
 	html := lastEdit(g, note)
-	if !strings.HasPrefix(html, finished) || !strings.Contains(html, "<p>✓ You chose 1 · Yes</p>") {
+	if !strings.HasPrefix(html, finished) || strings.Count(html, chose1) != 1 {
 		t.Errorf("the message ends up as\n%s", html)
 	}
 }
@@ -887,5 +888,21 @@ func TestAMessageThatBecameAFinishedTurnAnswersNothing(t *testing.T) {
 				t.Errorf("the finished turn is headed otherwise now:\n%s", html)
 			}
 		})
+	}
+}
+
+// What was chosen is said once, under what was asked: the heading only
+// says that the prompt was answered, and nothing is said of how to answer.
+func TestAChoiceStandsUnderWhatWasAskedAndNotInTheHeading(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	html := lastEdit(g, note)
+	heading, body, _ := strings.Cut(html, "</h3>")
+	if strings.Contains(heading, "chose") || strings.Contains(heading, "Yes") {
+		t.Errorf("the heading says what was chosen: %s", heading)
+	}
+	if strings.Count(body, chose1) != 1 || !strings.HasSuffix(body, "<b>Do you want to proceed?</b></p>"+chose1) || strings.Contains(body, "<footer>") {
+		t.Errorf("under the heading the message reads\n%s", body)
 	}
 }

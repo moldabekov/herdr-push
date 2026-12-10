@@ -147,25 +147,31 @@ func unpressed(err error) string {
 	return pressFailed
 }
 
-// chose says which choice was pressed, for a heading.
-func chose(key, name string) string {
-	if key == "esc" {
-		return "you pressed Esc"
-	}
-	return "you chose " + name
-}
-
-// choiceLine is chose as a line of its own: what a message says of a choice
-// at its end, once its heading tells of the finished turn.
+// choiceLine says which choice was pressed. It stands at the end of the
+// message that asked: the heading tells what became of the prompt, and
+// later of the turn, and has no room for it.
 func choiceLine(key, name string) string {
-	said := chose(key, name)
-	return markAnswered + " " + strings.ToUpper(said[:1]) + said[1:]
+	if key == "esc" {
+		return markAnswered + " You pressed Esc"
+	}
+	return markAnswered + " You chose " + name
 }
 
 // settle changes the heading of a message to say what became of it, and
 // reports whether it did. Only a message in the rich layout has a heading,
 // and it is changed once. It never touches which message may answer.
 func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what string) bool {
+	return t.conclude(ctx, messageID, mark, what, "")
+}
+
+// chosen is settle for a prompt that a choice answered. Its heading says
+// that it was answered, and line, at its end, says by which choice.
+func (t *Telegram) chosen(ctx context.Context, messageID int64, line string) bool {
+	return t.conclude(ctx, messageID, markAnswered, answeredHere, line)
+}
+
+// conclude is settle that also ends the message with a line, when given one.
+func (t *Telegram) conclude(ctx context.Context, messageID int64, mark, what, line string) bool {
 	t.mu.Lock()
 	r, ok := t.kept[messageID]
 	delete(t.kept, messageID)
@@ -173,10 +179,14 @@ func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what strin
 	if !ok {
 		return false
 	}
+	sent := r.sent
+	if line != "" {
+		sent = sent.Closing(line)
+	}
 	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	heading := notify.Heading(mark + " " + r.about + ": " + what)
-	if err := t.Bot.EditRich(ctx, messageID, heading, r.sent); err != nil {
+	if err := t.Bot.EditRich(ctx, messageID, heading, sent); err != nil {
 		t.logf("telegram replies: %v", err)
 		return false
 	}
@@ -797,10 +807,11 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.settle(ctx, note, markGone, notAnswered)
 	default:
 		t.answerTap(ctx, c, "Pressed "+k)
-		t.Bot.Chose(note, choiceLine(k, name))
+		line := choiceLine(k, name)
+		t.Bot.Chose(note, line)
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
-		if !t.settle(ctx, note, markAnswered, chose(k, name)) {
+		if !t.chosen(ctx, note, line) {
 			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
 		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
@@ -960,7 +971,7 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 	if t.refused(ctx, r, true, err, what) {
 		return
 	}
-	t.settle(ctx, r.note, markAnswered, chose(text, name))
+	t.chosen(ctx, r.note, choiceLine(text, name))
 	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(r.s.agent)))
 	t.logf("telegram: choice %s -> %s", text, r.s.agent.Key())
 }

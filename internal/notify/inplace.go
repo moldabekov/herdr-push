@@ -114,7 +114,17 @@ func choice(last tail, m Message) string {
 	if last.chose == "" || m.Started.IsZero() || last.chosen.Before(m.Started) {
 		return ""
 	}
-	return "<p>" + html.EscapeString(last.chose) + "</p>"
+	return closing(last.chose)
+}
+
+// closing lays out the line a message ends with.
+func closing(line string) string { return "<p>" + html.EscapeString(line) + "</p>" }
+
+// Closing returns what is kept of a message with a line at its end: what
+// was chosen on it.
+func (s Sent) Closing(line string) Sent {
+	s.Body += closing(line)
+	return s
 }
 
 // finish writes a finished turn into the agent's last message, when that is
