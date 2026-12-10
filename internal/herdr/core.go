@@ -16,6 +16,8 @@ import (
 // Core follows herdr-core, the runtime behind the herdr app, through hc.
 type Core struct {
 	HC string // path or name of the hc binary
+	// Terminals, when set, hears of every terminal, with or without an agent.
+	Terminals TerminalObserver
 }
 
 func (c *Core) Name() string { return "core" }
@@ -39,11 +41,70 @@ type coreTerminal struct {
 	Address    string            `json:"address"`
 	Title      string            `json:"title"`
 	State      string            `json:"state"`
+	Created    int64             `json:"created_ms"`
+	PID        int               `json:"pid"`
+	Parent     json.RawMessage   `json:"parent"` // the terminal that started it, when one did
 	Labels     map[string]string `json:"labels"`
 	Status     *coreStatus       `json:"status"`
-	Foreground *struct {
-		Name string `json:"name"`
-	} `json:"foreground"`
+	Foreground *coreFront        `json:"foreground"`
+}
+
+// coreFront is the program in front of a terminal.
+type coreFront struct {
+	Name string `json:"name"`
+	PID  int    `json:"pid"`
+	Cwd  string `json:"cwd"`
+}
+
+const (
+	stateLive = "live"      // the state of a terminal that runs
+	tabLabel  = "herdr.tab" // the label of a terminal that is a tab of the window
+)
+
+// hasParent reports whether another terminal started this one.
+func (t coreTerminal) hasParent() bool {
+	p := strings.TrimSpace(string(t.Parent))
+	return p != "" && p != "null" && p != `""`
+}
+
+// terminal returns what a listener to terminals is told of this one.
+func (t coreTerminal) terminal(source string) Terminal {
+	out := Terminal{
+		Source: source, Address: t.Address, Created: t.Created, Where: t.Labels["where"],
+		Window: t.Labels[tabLabel] != "" && !t.hasParent(),
+	}
+	if f := t.Foreground; f != nil {
+		out.Program, out.Folder = f.Name, f.Cwd
+		// Two process ids that are both unknown are not the same program.
+		out.OwnFront = f.PID != 0 && f.PID == t.PID
+	}
+	if st := t.Status; st != nil {
+		out.App, out.State = st.App, st.State
+	}
+	return out
+}
+
+// seen tells the listener to terminals, when there is one, of a terminal
+// that runs.
+func (c *Core) seen(t *coreTerminal) {
+	if c.Terminals != nil && t.State == stateLive {
+		c.Terminals.Seen(t.terminal(c.Name()))
+	}
+}
+
+// listed tells the listener to terminals, when there is one, of every
+// terminal that runs.
+func (c *Core) listed(terms []coreTerminal) {
+	if c.Terminals == nil {
+		return
+	}
+	live := []Terminal{}
+	for _, t := range terms {
+		if t.State == stateLive {
+			live = append(live, t.terminal(c.Name()))
+		}
+	}
+	c.Terminals.Listed(c.Name(), live)
 }
 
 type coreStatus struct {
@@ -109,17 +170,16 @@ func (c *Core) follow(r io.Reader, obs Observer) error {
 		}
 		if first {
 			first = false
-			var snap struct {
-				Terminals []coreTerminal `json:"terminals"`
+			all, err := snapshot(line)
+			if err != nil {
+				return err
 			}
-			if err := json.Unmarshal(line, &snap); err != nil {
-				return fmt.Errorf("hc events: snapshot: %w", err)
-			}
-			for i := range snap.Terminals {
-				t := snap.Terminals[i]
+			for i := range all {
+				t := all[i]
 				terms[t.Address] = &t
 				obs(t.agent(), true)
 			}
+			c.listed(all)
 			continue
 		}
 		var ev coreEvent
@@ -136,6 +196,23 @@ func (c *Core) follow(r io.Reader, obs Observer) error {
 	return errors.New("hc events: stream ended")
 }
 
+// snapshot reads the first line of a stream: every terminal there is.
+//
+// A line that holds no list of terminals is no snapshot. Taken as an empty
+// one, it would say that every terminal known until then has ended.
+func snapshot(line []byte) ([]coreTerminal, error) {
+	var snap struct {
+		Terminals *[]coreTerminal `json:"terminals"`
+	}
+	if err := json.Unmarshal(line, &snap); err != nil {
+		return nil, fmt.Errorf("hc events: snapshot: %w", err)
+	}
+	if snap.Terminals == nil {
+		return nil, errors.New("hc events: the first line is no snapshot")
+	}
+	return *snap.Terminals, nil
+}
+
 func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer) error {
 	p := ev.Params
 	switch p.Type {
@@ -146,6 +223,7 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		if json.Unmarshal(p.Data, &t) == nil && t.Address != "" {
 			terms[t.Address] = &t
 			obs(t.agent(), true)
+			c.seen(&t)
 		}
 		return nil
 	case "removed", "finished":
@@ -154,6 +232,9 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 			obs(t.agent(), false)
 		}
 		delete(terms, p.Terminal)
+		if c.Terminals != nil && p.Terminal != "" {
+			c.Terminals.Ended(c.Name(), p.Terminal)
+		}
 		return nil
 	}
 	t := terms[p.Terminal]
@@ -161,23 +242,27 @@ func (c *Core) apply(terms map[string]*coreTerminal, ev coreEvent, obs Observer)
 		t = &coreTerminal{Address: p.Terminal, Labels: map[string]string{}}
 		terms[p.Terminal] = t
 	}
-	t.update(p.Type, p.Data, obs)
+	if t.update(p.Type, p.Data, obs) {
+		c.seen(t)
+	}
 	return nil
 }
 
-// update takes a change of one terminal: its status, title or labels. Only a
-// new status is something to observe.
-func (t *coreTerminal) update(kind string, data json.RawMessage, obs Observer) {
+// update takes a change of one terminal: its status, its title, its labels
+// or what runs in front. Only a new status is something to observe of its
+// agent. It reports whether a listener to terminals has something to hear.
+func (t *coreTerminal) update(kind string, data json.RawMessage, obs Observer) bool {
 	switch kind {
 	case "status":
 		var d struct {
 			Status *coreStatus `json:"status"`
 		}
 		if json.Unmarshal(data, &d) != nil {
-			return
+			return false
 		}
 		t.Status = d.Status
 		obs(t.agent(), false)
+		return true
 	case "title":
 		var d struct {
 			Title string `json:"title"`
@@ -191,8 +276,16 @@ func (t *coreTerminal) update(kind string, data json.RawMessage, obs Observer) {
 		}
 		if json.Unmarshal(data, &d) == nil && d.Labels != nil {
 			t.Labels = d.Labels
+			return true
+		}
+	case "foreground":
+		var f coreFront
+		if json.Unmarshal(data, &f) == nil {
+			t.Foreground = &f
+			return true
 		}
 	}
+	return false
 }
 
 // Every hc call puts "--" before the address and what follows it. hc then

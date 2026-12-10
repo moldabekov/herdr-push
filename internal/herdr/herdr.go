@@ -7,6 +7,7 @@ package herdr
 
 import (
 	"context"
+	"strconv"
 	"strings"
 )
 
@@ -31,6 +32,48 @@ func (a Agent) Name() string {
 		return a.App
 	}
 	return "agent"
+}
+
+// Terminal is one terminal of a herdr runtime, whether an agent runs in it
+// or not.
+type Terminal struct {
+	Source  string // "core"
+	Address string // t7, vps/t7
+	// Created is when the terminal was made, in milliseconds. An address can
+	// be given to another terminal later; with Created it names one terminal
+	// for good. 0 when the runtime did not say.
+	Created int64
+	Where   string // its space and tab, e.g. "api / 1"
+	// Window says it is a tab of the herdr window, and not a terminal that an
+	// agent started for a job of its own.
+	Window  bool
+	Program string // what runs in front, e.g. zsh, vim, claude
+	Folder  string // the folder of what runs in front
+	// OwnFront says the terminal's own program is in front: nothing that was
+	// started from it still runs. For a shell that is "at its prompt". For a
+	// terminal that was started with a script it is the script.
+	OwnFront bool
+	App      string // the agent that reports a status, when one does
+	State    string // that agent's state; empty when none
+}
+
+// Key identifies the terminal across backends, as Agent.Key does its agent.
+func (t Terminal) Key() string { return t.Source + "/" + t.Address }
+
+// ID names one terminal for good, see Created.
+func (t Terminal) ID() string { return t.Key() + "@" + strconv.FormatInt(t.Created, 10) }
+
+// TerminalObserver hears of the terminals of a backend. The calls come from
+// the goroutine that follows the stream, which waits for each: they must
+// return quickly.
+type TerminalObserver interface {
+	// Listed gives every live terminal of a source at once, when a stream
+	// starts. A terminal that was known before and is not listed has ended.
+	Listed(source string, all []Terminal)
+	// Seen gives one terminal that is new or has changed.
+	Seen(t Terminal)
+	// Ended says the terminal at an address finished or was removed.
+	Ended(source, address string)
 }
 
 // Observer receives the current state of an agent. initial is true for states
