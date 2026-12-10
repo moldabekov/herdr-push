@@ -103,11 +103,15 @@ func (t *Telegram) remember(messageID int64, key string, r rich) {
 	if t.kept == nil {
 		t.kept = map[int64]rich{}
 	}
+	// A message that became a finished turn comes here again. It is still
+	// one message: counted twice, it would be forgotten while it is known.
+	if _, known := t.targets[messageID]; !known {
+		t.order = append(t.order, messageID)
+	}
 	t.targets[messageID] = key
 	if r.sent.Body != "" {
 		t.kept[messageID] = r
 	}
-	t.order = append(t.order, messageID)
 	for len(t.order) > keepTargets {
 		delete(t.targets, t.order[0])
 		delete(t.kept, t.order[0])
@@ -143,18 +147,31 @@ func unpressed(err error) string {
 	return pressFailed
 }
 
-// chose says which choice was pressed, for a heading.
-func chose(key, name string) string {
+// choiceLine says which choice was pressed. It stands at the end of the
+// message that asked: the heading tells what became of the prompt, and
+// later of the turn, and has no room for it.
+func choiceLine(key, name string) string {
 	if key == "esc" {
-		return "you pressed Esc"
+		return markAnswered + " You pressed Esc"
 	}
-	return "you chose " + name
+	return markAnswered + " You chose " + name
 }
 
 // settle changes the heading of a message to say what became of it, and
 // reports whether it did. Only a message in the rich layout has a heading,
 // and it is changed once. It never touches which message may answer.
 func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what string) bool {
+	return t.conclude(ctx, messageID, mark, what, "")
+}
+
+// chosen is settle for a prompt that a choice answered. Its heading says
+// that it was answered, and line, at its end, says by which choice.
+func (t *Telegram) chosen(ctx context.Context, messageID int64, line string) bool {
+	return t.conclude(ctx, messageID, markAnswered, answeredHere, line)
+}
+
+// conclude is settle that also ends the message with a line, when given one.
+func (t *Telegram) conclude(ctx context.Context, messageID int64, mark, what, line string) bool {
 	t.mu.Lock()
 	r, ok := t.kept[messageID]
 	delete(t.kept, messageID)
@@ -162,10 +179,20 @@ func (t *Telegram) settle(ctx context.Context, messageID int64, mark, what strin
 	if !ok {
 		return false
 	}
+	sent := r.sent
+	if line != "" {
+		sent = sent.Closing(line)
+	}
 	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	heading := notify.Heading(mark + " " + r.about + ": " + what)
-	if err := t.Bot.EditRich(ctx, messageID, heading, r.sent); err != nil {
+	err := t.Bot.EditRich(ctx, messageID, heading, sent)
+	if errors.Is(err, notify.ErrRewritten) {
+		// The agent was faster: the message shows its finished turn, and
+		// with it what was chosen. There is nothing left to say.
+		return true
+	}
+	if err != nil {
 		t.logf("telegram replies: %v", err)
 		return false
 	}
@@ -499,6 +526,11 @@ func (t *Telegram) allowed(chat int64, from, senderChat *sender) bool {
 // dispatch hands one update to its handler when its sender may act.
 // Everything else is dropped unread.
 func (t *Telegram) dispatch(ctx context.Context, u update) {
+	// Whoever wrote a message in the chat, and whatever it holds: the bot's
+	// messages before it are no longer the last ones.
+	if m := u.Message; m != nil && strconv.FormatInt(m.Chat.ID, 10) == t.Bot.ChatID {
+		t.Bot.Saw(m.MessageID)
+	}
 	if m := u.Message; m != nil && t.allowed(m.Chat.ID, m.From, m.SenderChat) {
 		t.handle(ctx, m)
 	}
@@ -750,6 +782,37 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	}
 }
 
+// press claims a message for a tap and presses its key. what says, for a
+// failure, how to word it.
+//
+// The bot is told of the choice before the key goes down. The agent may
+// finish at once, and the finished turn that is then written into the
+// message has to find the choice there. A key that was not pressed chose
+// nothing: the person may answer at the terminal, with another choice.
+func (t *Telegram) press(ctx context.Context, note int64, s seen, k string) (name, what string, err error) {
+	p, err := t.claim(ctx, note, s)
+	if err != nil {
+		return "", nothingPressed, err
+	}
+	t.Bot.Chose(note, choiceLine(k, labelOf(p, k)))
+	if name, err = t.choose(ctx, s, p, k); err != nil {
+		t.Bot.Chose(note, "")
+		return "", unpressed(err), err
+	}
+	return name, "", nil
+}
+
+// labelOf returns the label of the choice a prompt offers for a key, and
+// nothing when it offers none.
+func labelOf(p notify.Prompt, key string) string {
+	for _, o := range p.Options {
+		if o.Key == key {
+			return o.Label
+		}
+	}
+	return ""
+}
+
 // tapKey acts on a choice or Esc button.
 func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 	note := c.Message.MessageID
@@ -764,13 +827,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.dropButtons(ctx, note)
 		return
 	}
-	name, what := "", nothingPressed
-	p, err := t.claim(ctx, note, s)
-	if err == nil {
-		if name, err = t.choose(ctx, s, p, k); err != nil {
-			what = unpressed(err)
-		}
-	}
+	name, what, err := t.press(ctx, note, s, k)
 	switch {
 	case errors.Is(err, errEarlier):
 		t.answerTap(ctx, c, "That is not what it asks now. See the new message.")
@@ -783,7 +840,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.answerTap(ctx, c, "Pressed "+k)
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
-		if !t.settle(ctx, note, markAnswered, chose(k, name)) {
+		if !t.chosen(ctx, note, choiceLine(k, name)) {
 			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
 		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
@@ -943,7 +1000,7 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 	if t.refused(ctx, r, true, err, what) {
 		return
 	}
-	t.settle(ctx, r.note, markAnswered, chose(text, name))
+	t.chosen(ctx, r.note, choiceLine(text, name))
 	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(r.s.agent)))
 	t.logf("telegram: choice %s -> %s", text, r.s.agent.Key())
 }

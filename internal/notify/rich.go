@@ -54,6 +54,7 @@ type Layout struct {
 
 	picture string // the part of Body that shows the picture
 	footer  string // the end of Body, which says how to answer
+	agent   string // the agent it tells about
 }
 
 // Heading returns text as the heading of a rich message.
@@ -79,7 +80,7 @@ func (t *Telegram) Layout(m Message, answers bool) Layout {
 	if m.Full != "" {
 		v = screen.Read(m.App, m.Full, asks)
 	}
-	l := Layout{Heading: Heading(m.Headline()), Silent: m.Event == "done"}
+	l := Layout{Heading: Heading(m.Headline()), Silent: m.Event == "done", agent: agentOf(m)}
 	question := richQuestion(m, p, asks)
 	// A message that shows what is asked need not repeat herdr's line about it.
 	shown := asks && v.Known && (v.Body != "" || question != "")
@@ -267,15 +268,36 @@ func media(source string) []any {
 	return []any{map[string]any{"id": photoID, "media": map[string]any{"type": "photo", "media": source}}}
 }
 
+// request returns a layout as the Bot API takes a rich message, and the
+// picture that goes with it.
+func (l Layout) request() (map[string]any, []File) {
+	rich := map[string]any{"html": l.Heading + l.Body, "skip_entity_detection": true}
+	if l.Photo == nil {
+		return rich, nil
+	}
+	rich["media"] = media("attach://" + photoFile)
+	return rich, []File{{Name: photoFile, Data: l.Photo}}
+}
+
+// kept returns what is kept of a message that shows a layout, given the
+// rich message Telegram answered with.
+//
+// It is what an edit shows once the message was answered or is no longer
+// asked: how to answer has no place there.
+func (l Layout) kept(id int64, answer json.RawMessage) Sent {
+	sent := Sent{ID: strconv.FormatInt(id, 10), Body: strings.TrimSuffix(l.Body, l.footer), Photo: largestPhoto(answer)}
+	if sent.Photo == "" {
+		// An edit must name the picture again. Without its file id it
+		// cannot, so the body that is kept for an edit shows none.
+		sent.Body = strings.Replace(sent.Body, l.picture, "", 1)
+	}
+	return sent
+}
+
 // SendRich posts a rich message, optionally as a reply. What it returns
 // holds what a later edit of the message needs.
 func (t *Telegram) SendRich(ctx context.Context, l Layout, replyTo int64) (Sent, error) {
-	rich := map[string]any{"html": l.Heading + l.Body, "skip_entity_detection": true}
-	var files []File
-	if l.Photo != nil {
-		rich["media"] = media("attach://" + photoFile)
-		files = []File{{Name: photoFile, Data: l.Photo}}
-	}
+	rich, files := l.request()
 	params := map[string]any{"chat_id": t.ChatID, "rich_message": rich}
 	if replyTo != 0 {
 		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
@@ -293,15 +315,8 @@ func (t *Telegram) SendRich(ctx context.Context, l Layout, replyTo int64) (Sent,
 	if err := t.send(ctx, methodSendRich, params, files, &res); err != nil {
 		return Sent{}, err
 	}
-	// What is kept is what an edit shows once the message was answered or
-	// is no longer asked: how to answer has no place there.
-	sent := Sent{ID: strconv.FormatInt(res.MessageID, 10), Body: strings.TrimSuffix(l.Body, l.footer), Photo: largestPhoto(res.Rich)}
-	if sent.Photo == "" {
-		// An edit must name the picture again. Without its file id it
-		// cannot, so the body that is kept for an edit shows none.
-		sent.Body = strings.Replace(sent.Body, l.picture, "", 1)
-	}
-	return sent, nil
+	t.chat.add(res.MessageID, l.agent)
+	return l.kept(res.MessageID, res.Rich), nil
 }
 
 // largestPhoto finds the picture in the rich message Telegram sent back and
@@ -343,11 +358,16 @@ func (t *Telegram) EditRich(ctx context.Context, messageID int64, heading string
 	if s.Body == "" {
 		return errors.New("telegram editMessageText: not a rich message")
 	}
+	t.edits.Lock()
+	defer t.edits.Unlock()
+	if t.chat.wasRewritten(messageID) {
+		return ErrRewritten
+	}
 	rich := map[string]any{"html": heading + s.Body, "skip_entity_detection": true}
 	if s.Photo != "" {
 		rich["media"] = media(s.Photo)
 	}
-	return t.Call(ctx, "editMessageText", map[string]any{"chat_id": t.ChatID, "message_id": messageID, "rich_message": rich}, nil)
+	return t.Call(ctx, methodEditText, map[string]any{"chat_id": t.ChatID, "message_id": messageID, "rich_message": rich}, nil)
 }
 
 // Post sends a notification, optionally as a reply: laid out richly, and

@@ -183,7 +183,15 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: message can't be edited"}`)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		// As Telegram does: the changed message comes back, and a picture
+		// that was sent with the change has a file id of its own.
+		id, _ := params["message_id"].(float64)
+		result := map[string]any{"message_id": id}
+		if params[filesSent] != nil {
+			photo := []any{map[string]any{"file_id": fmt.Sprintf("pic-%.0f-again", id), "width": 800, "height": 400}}
+			result["rich_message"] = map[string]any{"blocks": []any{map[string]any{"type": "photo", "photo": photo}}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
 	default:
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 	}

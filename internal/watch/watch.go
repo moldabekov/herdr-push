@@ -80,6 +80,7 @@ type Watcher struct {
 	last  map[string]time.Time // agent key + event -> last notification
 	seen  map[string]herdr.Agent
 	turn  map[string]time.Time // agent key -> when its current turn started
+	began map[string]time.Time // agent key -> when the turn of its last event began, when that was seen
 	rev   map[string]uint64    // agent key -> revision, see Agent
 }
 
@@ -131,6 +132,7 @@ func (w *Watcher) init() {
 	if w.state == nil {
 		w.state, w.last, w.seen, w.turn = map[string]string{}, map[string]time.Time{}, map[string]herdr.Agent{}, map[string]time.Time{}
 		w.rev = map[string]uint64{}
+		w.began = map[string]time.Time{}
 	}
 }
 
@@ -147,6 +149,9 @@ func (w *Watcher) lost(backend string) {
 	for key, a := range w.seen {
 		if a.Source == backend {
 			w.rev[key]++
+			// A turn may end and the next begin unseen. The one that runs
+			// when the stream is back is not known to be the one that began.
+			delete(w.turn, key)
 		}
 	}
 }
@@ -157,6 +162,14 @@ func newQuestion(old, cur herdr.Agent) bool {
 }
 
 // sameStatus reports whether two observations of an agent say the same thing.
+// turnOf returns when the turn began that the agent's last event belongs
+// to, and the zero time when nobody saw it begin.
+func (w *Watcher) turnOf(key string) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.began[key]
+}
+
 func sameStatus(old, cur herdr.Agent) bool {
 	return old.State == cur.State && old.Kind == cur.Kind && old.Msg == cur.Msg
 }
@@ -194,6 +207,11 @@ func (w *Watcher) event(a herdr.Agent, initial bool) string {
 	started, timed := w.turn[key]
 	if !busy(a.State) {
 		delete(w.turn, key)
+	}
+	if timed {
+		w.began[key] = started
+	} else {
+		delete(w.began, key)
 	}
 	// An agent seen for the first time is not a change: telling it would
 	// replay what is already on screen. One that already waits for someone
@@ -302,6 +320,7 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 	m := notify.Message{
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
+		Started: w.turnOf(a.Key()),
 	}
 	short, tall, full := w.screens(ctx, b, a, event)
 	var wg sync.WaitGroup

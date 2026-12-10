@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -39,6 +40,9 @@ type Message struct {
 	// Full is the whole screen. Only a service that asks for it gets it,
 	// see Fuller, and it never leaves in a webhook.
 	Full string `json:"-"`
+	// Started is when the turn began that the event belongs to; zero when
+	// nobody saw it begin. It never leaves in a webhook.
+	Started time.Time `json:"-"`
 }
 
 // Place names where an agent runs: its space and tab, then its address.
@@ -272,6 +276,8 @@ type Telegram struct {
 	Logf func(format string, args ...any)
 
 	pace      pace                         // holds messages back after Telegram refused one
+	chat      chat                         // which message is the last one, and what became of the others
+	edits     sync.Mutex                   // held while a message is changed, so that changes arrive in order
 	plainOnly atomic.Bool                  // this Bot API was found to have no rich messages
 	draw      func(string) ([]byte, error) // picture.PNG unless set (for tests)
 }
@@ -400,6 +406,7 @@ func (t *Telegram) sendPlain(ctx context.Context, text string, replyTo int64, ro
 	if err := t.send(ctx, methodSendMessage, params, nil, &res); err != nil {
 		return 0, err
 	}
+	t.chat.add(res.MessageID, "")
 	return res.MessageID, nil
 }
 
@@ -531,8 +538,15 @@ func ReadPrompt(screen string) Prompt {
 // Options finds the numbered choices a screen offers, see ReadPrompt.
 func Options(screen string) []Option { return ReadPrompt(screen).Options }
 
-// Send sends a notification, see Post.
+// Send sends a notification, see Post. A finished turn is written into the
+// agent's last message when nothing came after it, see finish. Only a rich
+// message is one that can be written into.
 func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
+	if m.Event == "done" {
+		if sent, told, err := t.finish(ctx, m); told {
+			return sent, err
+		}
+	}
 	return t.Post(ctx, m, 0)
 }
 

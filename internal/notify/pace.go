@@ -160,6 +160,7 @@ func (t *Telegram) turn(ctx context.Context, method string) error {
 const (
 	methodSendMessage = "sendMessage"
 	methodSendRich    = "sendRichMessage"
+	methodEditText    = "editMessageText"
 )
 
 // send calls a method that posts a message. When Telegram refuses it for

@@ -11,10 +11,13 @@ import (
 	"github.com/yatping/herdr-push/internal/cells"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/watch"
+	"strconv"
 )
 
 const (
-	chose1   = "<h3>✓ api / 1 (t7) · claude-code: you chose 1 · Yes</h3>"
+	// What was chosen stands at the end of a message, not in its heading.
+	chose1   = "<p>✓ You chose 1 · Yes</p>"
 	fromHere = "<h3>✓ api / 1 (t7) · claude-code: answered from here</h3>"
 	gone     = "<h3>◽ api / 1 (t7) · claude-code: no longer asked</h3>"
 )
@@ -35,8 +38,8 @@ func TestAPromptAnsweredFromTelegramSaysWhatWasChosen(t *testing.T) {
 		t.Fatalf("keys = %q", keys)
 	}
 	e := g.bot.edits()
-	if len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
-		t.Fatalf("edits = %+v, want the prompt's heading to say what was chosen", e)
+	if len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
+		t.Fatalf("edits = %+v, want the prompt to say at its end what was chosen", e)
 	}
 	if !strings.Contains(e[0].html, "<p><b>Do you want to proceed?</b></p>") || !e[0].media {
 		t.Errorf("the rest of the message must stay, picture and all: %+v", e[0])
@@ -67,7 +70,7 @@ func TestEscSaysEsc(t *testing.T) {
 	g := newRichRig(t)
 	note := g.asks(askLs)
 	g.do(tap(1, 123, "key:esc", note))
-	if e := g.bot.edits(); len(e) != 1 || !strings.HasPrefix(e[0].html, "<h3>✓ api / 1 (t7) · claude-code: you pressed Esc</h3>") {
+	if e := g.bot.edits(); len(e) != 1 || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, "<p>✓ You pressed Esc</p>") {
 		t.Errorf("edits = %+v", e)
 	}
 }
@@ -116,7 +119,7 @@ func TestATypedChoiceMarksThePromptAndKeepsItsConfirmation(t *testing.T) {
 	if _, keys := g.backend.typed(); keys != "t7: 1" {
 		t.Fatalf("keys = %q", keys)
 	}
-	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
+	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
 		t.Errorf("edits = %+v", e)
 	}
 	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 (t7) · claude-code" {
@@ -218,7 +221,7 @@ func TestAChangeDuringAnAnswerDoesNotOverwriteWhatWasChosen(t *testing.T) {
 	g.backend.onKeys = func() { g.becomes("working") }
 	g.do(tap(1, 123, "key:1", note))
 	g.r.bg.Wait()
-	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, chose1) {
+	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
 		t.Errorf("edits = %+v, want only what was chosen", e)
 	}
 }
@@ -266,7 +269,7 @@ func TestReadShowsTheRichLayout(t *testing.T) {
 	}
 	// Two headings changed: the notification's, when Read took its place,
 	// and the new message's, when it was answered.
-	if h := headings(g); len(g.bot.edits()) != 2 || h[note] != seeNewer || h[fresh] != chose1 {
+	if h := headings(g); len(g.bot.edits()) != 2 || h[note] != seeNewer || h[fresh] != fromHere || !strings.HasSuffix(lastEdit(g, fresh), chose1) {
 		t.Errorf("headings = %+v after %d edits", h, len(g.bot.edits()))
 	}
 }
@@ -739,4 +742,203 @@ func TestAFailedPressIsNotSaidToHavePressedNothing(t *testing.T) {
 			t.Errorf("keys = %q", keys)
 		}
 	})
+}
+
+// finished is how a message is headed that shows a finished turn.
+const finished = "<h3>✅ api / 1 (t7) · claude-code is done</h3>"
+
+// lastEdit returns what a message was last changed to.
+func lastEdit(g *rig, id int64) string {
+	out := ""
+	for _, e := range g.bot.edits() {
+		if e.id == id {
+			out = e.html
+		}
+	}
+	return out
+}
+
+// The message that asked becomes the finished turn when nothing came after
+// it. What was tapped on it stood in its heading, and goes to its end.
+func TestATapIsToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	if id := g.becomes("done"); id != note {
+		t.Fatalf("the finished turn came as message %d, want it in message %d", id, note)
+	}
+	html := lastEdit(g, note)
+	if !strings.HasPrefix(html, finished) || strings.Count(html, chose1) != 1 {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+}
+
+func TestEscIsToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:esc", note))
+	g.becomes("working")
+	g.becomes("done")
+	if html := lastEdit(g, note); !strings.Contains(html, "<p>✓ You pressed Esc</p>") {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+}
+
+// A message that became a finished turn is still about its agent.
+func TestAReplyToAMessageThatBecameAFinishedTurnReachesItsAgent(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	g.becomes("done")
+	g.do(msg(600, 123, "run the tests too", note))
+	if sends, _ := g.backend.typed(); !strings.Contains(sends, "run the tests too") {
+		t.Errorf("typed %q; the bot said %q", sends, g.bot.lastText())
+	}
+}
+
+// One message may become a finished turn again and again. It is one of the
+// messages that are remembered, however often it was changed.
+func TestAMessageThatIsChangedOftenStaysKnown(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	again := watch.Delivery{
+		Notifier: g.r.Bot, Agent: t7("done"), Message: notify.Message{Event: "done"},
+		Sent: notify.Sent{ID: strconv.FormatInt(note, 10), Body: "<p>done</p>"},
+	}
+	for range keepTargets + 1 {
+		g.r.Delivered(again)
+	}
+	if _, ok := g.r.target(note); !ok {
+		t.Error("the message is no longer known, so a reply to it reaches nobody")
+	}
+}
+
+// Something came after the agent's message that the bot did not answer: a
+// picture, say. The finished turn must not be written in above it.
+func TestAfterAMessageOfThePersonAFinishedTurnComesNew(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.do(msg(600, 123, "", 0))
+	g.becomes("working")
+	if id := g.becomes("done"); id == note || strings.HasPrefix(lastEdit(g, note), finished) {
+		t.Errorf("the finished turn was written into message %d, above what came after it", note)
+	}
+}
+
+// The bot's messages are numbered across all its chats. What someone writes
+// to it elsewhere is not in this chat, and nobody here has seen it.
+func TestAMessageInAnotherChatDoesNotCount(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	g.do(msg(600, 999, "hello", 0))
+	g.becomes("working")
+	if id := g.becomes("done"); id != note {
+		t.Errorf("the finished turn came as message %d, want it in message %d", id, note)
+	}
+}
+
+// The person answered at the terminal, so the message is told to be no
+// longer asked, by a change that nobody waits for. However late that one
+// is, the finished turn is what the message shows in the end.
+func TestALateHeadingDoesNotHideAFinishedTurn(t *testing.T) {
+	for range 20 {
+		g := newRichRig(t)
+		note := g.asks(askLs)
+		g.becomes("working")
+		g.becomes("done")
+		g.r.bg.Wait()
+		if html := lastEdit(g, note); !strings.HasPrefix(html, finished) {
+			t.Fatalf("the message ends up as\n%s", html)
+		}
+	}
+}
+
+// A message that became a finished turn shows no prompt any more. When the
+// agent asks again, even the very same thing, nothing that is done to that
+// message answers it: the new prompt has a message of its own.
+func TestAMessageThatBecameAFinishedTurnAnswersNothing(t *testing.T) {
+	cases := map[string]func(g *rig, note int64){
+		"a late tap": func(g *rig, note int64) { g.do(tap(700, 123, "key:1", note)) },
+		"a typed 1":  func(g *rig, note int64) { g.do(msg(700, 123, "1", note)) },
+		"/keys":      func(g *rig, note int64) { g.do(msg(700, 123, "/keys 1", note)) },
+		"/type":      func(g *rig, note int64) { g.do(msg(700, 123, "/type yes", note)) },
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newRichRig(t)
+			note := g.asks(askLs)
+			g.do(tap(1, 123, "key:1", note))
+			g.becomes("working")
+			if id := g.becomes("done"); id != note {
+				t.Fatalf("the finished turn came as message %d, want it in message %d", id, note)
+			}
+			if next := g.asks(askLs); next == note {
+				t.Fatal("the new prompt has no message of its own")
+			}
+			sends, keys := g.backend.typed()
+			answer(g, note)
+			if s, k := g.backend.typed(); s != sends || k != keys {
+				t.Errorf("it reached the agent: sends %q, keys %q", s, k)
+			}
+			if html := lastEdit(g, note); !strings.HasPrefix(html, finished) {
+				t.Errorf("the finished turn is headed otherwise now:\n%s", html)
+			}
+		})
+	}
+}
+
+// What was chosen is said once, under what was asked: the heading only
+// says that the prompt was answered, and nothing is said of how to answer.
+func TestAChoiceStandsUnderWhatWasAskedAndNotInTheHeading(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "key:1", note))
+	html := lastEdit(g, note)
+	heading, body, _ := strings.Cut(html, "</h3>")
+	if strings.Contains(heading, "chose") || strings.Contains(heading, "Yes") {
+		t.Errorf("the heading says what was chosen: %s", heading)
+	}
+	if strings.Count(body, chose1) != 1 || !strings.HasSuffix(body, "<b>Do you want to proceed?</b></p>"+chose1) || strings.Contains(body, "<footer>") {
+		t.Errorf("under the heading the message reads\n%s", body)
+	}
+}
+
+// The agent finishes the moment the key goes down, before the tap is done
+// with. The finished turn is written into the message first, and it has to
+// say what was chosen all the same. Nothing is sent on top to say it again.
+func TestAnAgentThatFinishesAtOnceStillShowsWhatWasChosen(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.backend.onKeys = func() {
+		g.becomes("working")
+		g.becomes("done")
+	}
+	g.do(tap(1, 123, "key:1", note))
+	if html := lastEdit(g, note); !strings.HasPrefix(html, finished) || strings.Count(html, chose1) != 1 {
+		t.Errorf("the message ends up as\n%s", html)
+	}
+	if id := g.bot.lastID(); id != note {
+		t.Errorf("a message was sent on top: %q", g.bot.lastText())
+	}
+	if strings.Contains(g.log(), "finished turn by now") {
+		t.Errorf("a heading that came too late is no failure to report: %s", g.log())
+	}
+}
+
+// The key could not be pressed, and the person answers at the terminal, with
+// whatever choice. The finished turn must not say what was tapped here.
+func TestAChoiceThatCouldNotBePressedIsNotToldWithTheFinishedTurn(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.backend.keysErr = errors.New("hc keys: timed out")
+	g.do(tap(1, 123, "key:1", note))
+	g.becomes("working")
+	g.becomes("done")
+	if html := lastEdit(g, note); !strings.HasPrefix(html, finished) || strings.Contains(html, "You chose") {
+		t.Errorf("the message ends up as\n%s", html)
+	}
 }

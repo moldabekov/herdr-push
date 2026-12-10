@@ -1074,3 +1074,72 @@ func TestAPromptBesideAPanelIsHandedOnWithoutThePanel(t *testing.T) {
 		t.Errorf("the screen of another program was cut:\n%s", shared.got[1].Screen)
 	}
 }
+
+// A service that shows what was chosen in a turn must know which turn an
+// event belongs to. Every notification of one turn names the same start,
+// and one of a turn nobody saw begin names none.
+func TestANotificationSaysWhenItsTurnBegan(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	seen := &fakeNotifier{name: "seen"}
+	w := &Watcher{
+		Targets: []Target{{Notifier: seen, Wants: func(string) bool { return true }}},
+		Now:     func() time.Time { return now },
+		Logf:    func(string, ...any) {},
+	}
+	tell := func(address, state string, initial bool) {
+		t.Helper()
+		a := agent(address, state)
+		if ev, rev, _ := w.observe(a, initial); ev != "" {
+			w.Notify(context.Background(), nil, a, ev, rev)
+		}
+		now = now.Add(time.Minute)
+	}
+	began := now.Add(time.Minute)
+	tell("t1", "idle", false)
+	tell("t1", "working", false)
+	tell("t1", "blocked", false)
+	tell("t1", "working", false)
+	tell("t1", "done", false)
+	if len(seen.got) != 2 || !seen.got[0].Started.Equal(began) || !seen.got[1].Started.Equal(began) {
+		t.Fatalf("the prompt and the finished turn of one turn: %+v", seen.got)
+	}
+	next := now
+	tell("t1", "working", false)
+	tell("t1", "done", false)
+	if len(seen.got) != 3 || !seen.got[2].Started.Equal(next) {
+		t.Errorf("the next turn began at %v, its notification says %v", next, seen.got[len(seen.got)-1].Started)
+	}
+
+	// Found at work when the watcher starts, and in a list after the stream
+	// was down: when these turns began is not known.
+	tell("t2", "working", true)
+	tell("t2", "done", false)
+	tell("t1", "working", true)
+	tell("t1", "done", false)
+	if len(seen.got) != 5 || !seen.got[3].Started.IsZero() || !seen.got[4].Started.IsZero() {
+		t.Errorf("turns nobody saw begin: %+v", seen.got[3:])
+	}
+}
+
+// While the stream was down a turn may have ended and another begun. So a
+// turn that runs when the stream comes back is one nobody saw begin, even
+// if a turn of that agent was seen to begin before.
+func TestATurnThatRunsAfterTheStreamWasLostHasNoKnownStart(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	seen := &fakeNotifier{name: "seen"}
+	w := &Watcher{
+		Targets: []Target{{Notifier: seen, Wants: func(string) bool { return true }}},
+		Now:     func() time.Time { return now },
+		Logf:    func(string, ...any) {},
+	}
+	w.Observe(agent("t1", "idle"), false)
+	w.Observe(agent("t1", "working"), false)
+	w.lost("core")
+	w.Observe(agent("t1", "working"), true) // the list that comes with the new stream
+	a := agent("t1", "done")
+	ev, rev, _ := w.observe(a, false)
+	w.Notify(context.Background(), nil, a, ev, rev)
+	if len(seen.got) != 1 || !seen.got[0].Started.IsZero() {
+		t.Errorf("the finished turn says it began at %+v", seen.got)
+	}
+}
