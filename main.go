@@ -44,7 +44,7 @@ Usage:
   herdr-push test          send a test notification to every service
   herdr-push watch         follow herdr and notify (the default)
   herdr-push topics clear  delete the Telegram topics herdr-push made, with their
-                           messages, and turn off what it turned on of the bot
+                           messages, and set the bot's settings back
   herdr-push version
 
 Flags:

@@ -134,37 +134,59 @@ func me(enabled, users, sidebar bool) string {
 		`,"allows_users_to_create_topics":` + b[users] + `,"has_topic_sidebar":` + b[sidebar] + `}}`
 }
 
-func TestEnableTopicsTurnsOnOnlyWhatIsOff(t *testing.T) {
-	bot, api := richly(t)
-	api.answer(answers{methodGetMe: {http.StatusOK, me(true, false, false)}, methodSetSettings: {http.StatusOK, worked}})
-	changed, err := bot.EnableTopics(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"allows_users_to_create_topics", "has_topic_sidebar"}; !reflect.DeepEqual(changed, want) {
-		t.Errorf("changed %q, want %q", changed, want)
-	}
-	want := map[string]any{"allows_users_to_create_topics": true, "has_topic_sidebar": true}
-	if got := api.last(methodSetSettings).params; !reflect.DeepEqual(got, want) {
-		t.Errorf("set %v, want exactly %v", got, want)
+// The three settings, as herdr-push wants them: topics and the list at the
+// side on, and nobody but the bot making topics. Where people may make
+// topics, the apps put every message typed outside a topic into a new one.
+func TestEnableTopicsSetsWhatIsNotAsTopicsNeedIt(t *testing.T) {
+	for _, c := range []struct {
+		what        string
+		me          string
+		set, before map[string]any
+	}{
+		{
+			"a bot without topics: turning the mode on would let people make topics, so that is set in the same call",
+			`{"ok":true,"result":{"id":1,"is_bot":true}}`,
+			map[string]any{"has_topics_enabled": true, "allows_users_to_create_topics": false, "has_topic_sidebar": true},
+			map[string]any{"has_topics_enabled": false, "allows_users_to_create_topics": false, "has_topic_sidebar": false},
+		},
+		{
+			"topics on, people may make them, no list at the side",
+			me(true, true, false),
+			map[string]any{"allows_users_to_create_topics": false, "has_topic_sidebar": true},
+			map[string]any{"allows_users_to_create_topics": true, "has_topic_sidebar": false},
+		},
+		{
+			"only the list at the side is missing",
+			me(true, false, false),
+			map[string]any{"has_topic_sidebar": true},
+			map[string]any{"has_topic_sidebar": false},
+		},
+	} {
+		bot, api := richly(t)
+		api.answer(answers{methodGetMe: {http.StatusOK, c.me}, methodSetSettings: {http.StatusOK, worked}})
+		before, err := bot.EnableTopics(context.Background())
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		got := map[string]any{}
+		for name, was := range before {
+			got[name] = was
+		}
+		if !reflect.DeepEqual(got, c.before) {
+			t.Errorf("%s: says it changed %v, want %v (each with what it was)", c.what, got, c.before)
+		}
+		if set := api.last(methodSetSettings).params; !reflect.DeepEqual(set, c.set) {
+			t.Errorf("%s: set %v, want exactly %v", c.what, set, c.set)
+		}
 	}
 }
 
-func TestEnableTopicsTurnsOnAllThreeForABotWithoutTopics(t *testing.T) {
+func TestEnableTopicsChangesNothingWhenAllIsAsNeeded(t *testing.T) {
 	bot, api := richly(t)
-	api.answer(answers{methodGetMe: {http.StatusOK, `{"ok":true,"result":{"id":1,"is_bot":true}}`}, methodSetSettings: {http.StatusOK, worked}})
-	changed, err := bot.EnableTopics(context.Background())
-	if err != nil || len(changed) != 3 || changed[0] != "has_topics_enabled" {
-		t.Errorf("changed %q, %v, want all three, topic mode first", changed, err)
-	}
-}
-
-func TestEnableTopicsChangesNothingWhenAllIsOn(t *testing.T) {
-	bot, api := richly(t)
-	api.answer(answers{methodGetMe: {http.StatusOK, me(true, true, true)}})
-	changed, err := bot.EnableTopics(context.Background())
-	if err != nil || len(changed) != 0 {
-		t.Errorf("changed %q, %v, want nothing", changed, err)
+	api.answer(answers{methodGetMe: {http.StatusOK, me(true, false, true)}})
+	before, err := bot.EnableTopics(context.Background())
+	if err != nil || len(before) != 0 {
+		t.Errorf("changed %v, %v, want nothing", before, err)
 	}
 	if n := api.count(methodSetSettings); n != 0 {
 		t.Errorf("the settings were set %d times, want never", n)
@@ -183,38 +205,39 @@ func TestEnableTopicsSaysWhatFailed(t *testing.T) {
 
 	bot, api = richly(t)
 	api.answer(answers{methodGetMe: {http.StatusOK, me(false, false, false)}, methodSetSettings: {http.StatusBadRequest, refusing("Bad Request: method not found")}})
-	changed, err := bot.EnableTopics(context.Background())
-	if err == nil || !strings.Contains(err.Error(), methodSetSettings) || len(changed) != 0 {
-		t.Errorf("EnableTopics = %q, %v, want the refusal of setMySettings and nothing changed", changed, err)
+	before, err := bot.EnableTopics(context.Background())
+	if err == nil || !strings.Contains(err.Error(), methodSetSettings) || len(before) != 0 {
+		t.Errorf("EnableTopics = %v, %v, want the refusal of setMySettings and nothing changed", before, err)
 	}
 }
 
-func TestDisableTopicsTurnsOffWhatItIsTold(t *testing.T) {
+func TestRestoreTopicsSetsEachSettingToWhatItWas(t *testing.T) {
 	bot, api := richly(t)
 	api.answer(answers{methodSetSettings: {http.StatusOK, worked}})
-	if err := bot.DisableTopics(context.Background(), []string{"has_topics_enabled", "has_topic_sidebar"}); err != nil {
+	err := bot.RestoreTopics(context.Background(), map[string]bool{"has_topics_enabled": false, "allows_users_to_create_topics": true})
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{"has_topics_enabled": false, "has_topic_sidebar": false}
+	want := map[string]any{"has_topics_enabled": false, "allows_users_to_create_topics": true}
 	if got := api.last(methodSetSettings).params; !reflect.DeepEqual(got, want) {
 		t.Errorf("set %v, want exactly %v", got, want)
 	}
 }
 
-func TestDisableTopicsTouchesNoSettingThatIsNotForTopics(t *testing.T) {
+func TestRestoreTopicsTouchesNoSettingThatIsNotForTopics(t *testing.T) {
 	bot, api := richly(t)
-	err := bot.DisableTopics(context.Background(), []string{"has_topics_enabled", "can_join_groups"})
+	err := bot.RestoreTopics(context.Background(), map[string]bool{"has_topics_enabled": false, "can_join_groups": false})
 	if err == nil || !strings.Contains(err.Error(), "can_join_groups") {
-		t.Errorf("DisableTopics = %v, want a refusal that names the setting", err)
+		t.Errorf("RestoreTopics = %v, want a refusal that names the setting", err)
 	}
 	if n := api.count(methodSetSettings); n != 0 {
 		t.Errorf("the settings were set %d times, want never", n)
 	}
 }
 
-func TestDisableTopicsWithNothingToTurnOffAsksNothing(t *testing.T) {
+func TestRestoreTopicsWithNothingToRestoreAsksNothing(t *testing.T) {
 	bot, api := richly(t)
-	if err := bot.DisableTopics(context.Background(), nil); err != nil {
+	if err := bot.RestoreTopics(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := api.count(methodSetSettings); n != 0 {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -55,28 +56,30 @@ type Keeper struct {
 	Host  string // names this machine in a topic's name
 	Logf  func(format string, args ...any)
 	Now   func() time.Time // time.Now unless set (for tests)
-	// Setup, when set, turns on what topics need of the bot and returns the
-	// settings it turned on; (*notify.Telegram).EnableTopics is one. No call
-	// about a topic is made before it has worked once. What it turned on is
-	// remembered in the store.
-	Setup func(ctx context.Context) (turnedOn []string, err error)
+	// Setup, when set, sets the bot up for topics and returns the settings
+	// it changed, each with what it was before;
+	// (*notify.Telegram).EnableTopics is one. No call about a topic is made
+	// before it has worked once. What it changed is remembered in the store.
+	Setup func(ctx context.Context) (before map[string]bool, err error)
 
-	mu       sync.Mutex
-	terms    map[string]herdr.Terminal // by ID: the terminals that are followed
-	at       map[string]string         // terminal key -> the ID of the terminal there
-	have     map[string]Topic          // by ID: the topics there are
-	ended    map[string]bool           // by ID: terminals that have ended
-	renamed  map[string]time.Time      // by ID: when the topic was last renamed
-	since    map[string]time.Time      // by ID: since when the terminal reads as it does now
-	refused  map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
-	warned   map[string]bool           // terminal keys a warning was logged for
-	created  time.Time                 // when a topic was last made
-	hold     time.Time                 // nothing is asked of Telegram before this
-	failed   int                       // calls that failed in a row
-	unsaved  bool                      // the store does not hold what have and turnedOn do
-	ready    bool                      // the setup has worked
-	turnedOn []string                  // the settings of the bot a setup turned on, now or in an earlier run
-	wake     chan struct{}
+	mu      sync.Mutex
+	terms   map[string]herdr.Terminal // by ID: the terminals that are followed
+	at      map[string]string         // terminal key -> the ID of the terminal there
+	have    map[string]Topic          // by ID: the topics there are
+	ended   map[string]bool           // by ID: terminals that have ended
+	renamed map[string]time.Time      // by ID: when the topic was last renamed
+	since   map[string]time.Time      // by ID: since when the terminal reads as it does now
+	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
+	warned  map[string]bool           // terminal keys a warning was logged for
+	created time.Time                 // when a topic was last made
+	hold    time.Time                 // nothing is asked of Telegram before this
+	failed  int                       // calls that failed in a row
+	unsaved bool                      // the store does not hold what have and before do
+	ready   bool                      // the setup has worked
+	// before is what the settings of the bot were before a setup changed
+	// them, in this run or an earlier one.
+	before map[string]bool
+	wake   chan struct{}
 }
 
 // Open returns a keeper that knows the topics its store holds.
@@ -90,8 +93,9 @@ func Open(bot Bot, store *Store, host string, logf func(format string, args ...a
 		terms: map[string]herdr.Terminal{}, at: map[string]string{}, have: map[string]Topic{},
 		ended: map[string]bool{}, renamed: map[string]time.Time{}, refused: map[string]time.Time{},
 		since: map[string]time.Time{}, warned: map[string]bool{},
-		turnedOn: state.TurnedOn, wake: make(chan struct{}, 1),
+		before: map[string]bool{}, wake: make(chan struct{}, 1),
 	}
+	maps.Copy(k.before, state.Before)
 	for _, t := range state.Topics {
 		k.have[t.ID] = t
 		k.at[keyOf(t.ID)] = t.ID
@@ -257,11 +261,11 @@ func (k *Keeper) Run(ctx context.Context) {
 
 // job is one call to Telegram.
 type job struct {
-	kind     string   // jobSetup, jobDelete, jobCreate or jobRename
-	id       string   // the terminal
-	thread   int64    // its topic; what a creation returned
-	name     string   // the name to give
-	turnedOn []string // what a setup turned on
+	kind   string          // jobSetup, jobDelete, jobCreate or jobRename
+	id     string          // the terminal
+	thread int64           // its topic; what a creation returned
+	name   string          // the name to give
+	before map[string]bool // what a setup changed, each with what it was
 }
 
 const (
@@ -274,7 +278,7 @@ const (
 // what says what a job is, for the log.
 func (j *job) what() string {
 	if j.kind == jobSetup {
-		return "turning on what topics need of the bot"
+		return "setting the bot up for topics"
 	}
 	return j.kind + " for " + keyOf(j.id)
 }
@@ -299,7 +303,7 @@ func (k *Keeper) step(ctx context.Context) (did bool, wait time.Duration) {
 	}
 	k.mu.Lock()
 	k.done(j, err, k.now())
-	state := State{TurnedOn: slices.Clone(k.turnedOn)}
+	state := State{Before: maps.Clone(k.before)}
 	if k.unsaved {
 		for _, t := range k.have {
 			state.Topics = append(state.Topics, t)
@@ -331,8 +335,8 @@ func (k *Keeper) do(ctx context.Context, j *job) error {
 	defer cancel()
 	switch j.kind {
 	case jobSetup:
-		turnedOn, err := k.Setup(ctx)
-		j.turnedOn = turnedOn
+		before, err := k.Setup(ctx)
+		j.before = before
 		return err
 	case jobDelete:
 		return k.Bot.DeleteTopic(ctx, j.thread)
@@ -500,11 +504,12 @@ func (k *Keeper) succeeded(j *job, now time.Time) {
 	switch j.kind {
 	case jobSetup:
 		k.ready = true
-		for _, name := range j.turnedOn {
-			if !slices.Contains(k.turnedOn, name) {
-				k.turnedOn = append(k.turnedOn, name)
+		for _, name := range slices.Sorted(maps.Keys(j.before)) {
+			// What it was before herdr-push first changed it is what counts.
+			if _, known := k.before[name]; !known {
+				k.before[name] = j.before[name]
 			}
-			k.logf("topics: turned on %s of the bot; `herdr-push topics clear` turns it off again", name)
+			k.logf("topics: set %s of the bot; `herdr-push topics clear` sets it back to %v", name, k.before[name])
 		}
 	case jobDelete:
 		ended := k.ended[j.id]

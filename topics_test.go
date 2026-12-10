@@ -180,8 +180,8 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(state.Topics) != 0 || len(state.TurnedOn) != 3 {
-		t.Errorf("the state file holds %+v, want no topic and the three settings that were turned on", state)
+	if len(state.Topics) != 0 || len(state.Before) != 3 {
+		t.Errorf("the state file holds %+v, want no topic and what the three settings were before", state)
 	}
 	if _, err := os.Stat(store.Path); err != nil {
 		t.Errorf("no state file at %s: %v", store.Path, err)

@@ -20,15 +20,15 @@ func TestWhatWasSavedIsLoaded(t *testing.T) {
 		{ID: "core/t8@1765000000002", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"},
 		{ID: "core/t7@1765000000001", Thread: 101, Name: "⚠️ api / 1 (t7) · claude-code @mbp"},
 	}
-	turnedOn := []string{"has_topics_enabled", "has_topic_sidebar"}
-	if err := s.Save(State{Topics: saved, TurnedOn: turnedOn}); err != nil {
+	before := map[string]bool{"has_topics_enabled": false, "allows_users_to_create_topics": true}
+	if err := s.Save(State{Topics: saved, Before: before}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := State{Topics: []Topic{saved[1], saved[0]}, TurnedOn: turnedOn} // the topics in the order of their ids
+	want := State{Topics: []Topic{saved[1], saved[0]}, Before: before} // the topics in the order of their ids
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("loaded %+v\n  want %+v", got, want)
 	}
@@ -36,7 +36,7 @@ func TestWhatWasSavedIsLoaded(t *testing.T) {
 
 func TestNoStateFileIsNoTopics(t *testing.T) {
 	got, err := storeIn(t).Load()
-	if err != nil || len(got.Topics) != 0 || len(got.TurnedOn) != 0 {
+	if err != nil || len(got.Topics) != 0 || len(got.Before) != 0 {
 		t.Errorf("Load = %+v, %v, want nothing and no error", got, err)
 	}
 }
@@ -48,7 +48,7 @@ func TestAStateFileThatIsNotOursIsAnError(t *testing.T) {
 		"no version":                     `{"topics":[{"id":"core/t7@1","thread":101}]}`,
 		"a topic no id":                  `{"version":1,"topics":[{"id":"","thread":101}]}`,
 		"a topic no thread":              `{"version":1,"topics":[{"id":"core/t7@1","thread":0}]}`,
-		"a setting that is none of ours": `{"version":1,"topics":[],"turned_on":["can_join_groups"]}`,
+		"a setting that is none of ours": `{"version":1,"topics":[],"settings_before":{"can_join_groups":true}}`,
 	} {
 		s := storeIn(t)
 		if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
@@ -58,7 +58,7 @@ func TestAStateFileThatIsNotOursIsAnError(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := s.Load()
-		if err == nil || !strings.Contains(err.Error(), s.Path) || len(got.Topics) != 0 || len(got.TurnedOn) != 0 {
+		if err == nil || !strings.Contains(err.Error(), s.Path) || len(got.Topics) != 0 || len(got.Before) != 0 {
 			t.Errorf("%s: Load = %+v, %v, want an error that names the file", name, got, err)
 		}
 	}
@@ -131,7 +131,7 @@ func TestRemoveDeletesTheStateFile(t *testing.T) {
 	if err := s.Remove(); err != nil {
 		t.Errorf("removing a file that is not there: %v", err)
 	}
-	if err := s.Save(State{TurnedOn: []string{"has_topics_enabled"}}); err != nil {
+	if err := s.Save(State{Before: map[string]bool{"has_topics_enabled": false}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Remove(); err != nil {

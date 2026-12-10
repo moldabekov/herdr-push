@@ -28,9 +28,10 @@ type State struct {
 	// Topics are the topics it made. No call of the Bot API lists the
 	// topics of a chat: one that is not here can only be removed by hand.
 	Topics []Topic
-	// TurnedOn are the settings of the bot it turned on, so that clearing
-	// the topics can turn them off again and leave the others alone.
-	TurnedOn []string
+	// Before are the settings of the bot it changed, each with what it was
+	// before, so that clearing the topics can set them back and leave the
+	// others alone.
+	Before map[string]bool
 }
 
 // Store keeps the State of a chat in a file, so that a restart finds it.
@@ -44,9 +45,9 @@ const (
 
 // stateFile is the file's content.
 type stateFile struct {
-	Version  int      `json:"version"`
-	Topics   []Topic  `json:"topics"`
-	TurnedOn []string `json:"turned_on,omitempty"`
+	Version int             `json:"version"`
+	Topics  []Topic         `json:"topics"`
+	Before  map[string]bool `json:"settings_before,omitempty"`
 }
 
 // Load returns what the file holds. A file that is not there holds nothing.
@@ -73,12 +74,12 @@ func (s *Store) Load() (State, error) {
 		}
 	}
 	// The names go to Telegram as they are when the topics are cleared.
-	for _, name := range f.TurnedOn {
+	for name := range f.Before {
 		if !notify.IsTopicSetting(name) {
 			return State{}, fmt.Errorf("topics: %s names %q, which is no setting that topics need", s.Path, name)
 		}
 	}
-	return State{Topics: f.Topics, TurnedOn: f.TurnedOn}, nil
+	return State{Topics: f.Topics, Before: f.Before}, nil
 }
 
 // Save writes the state to the file, the topics in the order of their
@@ -87,7 +88,7 @@ func (s *Store) Load() (State, error) {
 func (s *Store) Save(state State) error {
 	sorted := slices.Clone(state.Topics)
 	slices.SortFunc(sorted, func(a, b Topic) int { return cmp.Compare(a.ID, b.ID) })
-	data, err := json.MarshalIndent(stateFile{Version: stateVersion, Topics: sorted, TurnedOn: state.TurnedOn}, "", " ")
+	data, err := json.MarshalIndent(stateFile{Version: stateVersion, Topics: sorted, Before: state.Before}, "", " ")
 	if err != nil {
 		return fmt.Errorf("topics: %w", err)
 	}

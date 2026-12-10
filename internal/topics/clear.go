@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,23 +15,24 @@ import (
 // Clearer is what Clear needs of Telegram. *notify.Telegram is one.
 type Clearer interface {
 	DeleteTopic(ctx context.Context, thread int64) error
-	DisableTopics(ctx context.Context, settings []string) error
+	RestoreTopics(ctx context.Context, before map[string]bool) error
 }
 
 // Cleared is what a Clear did.
 type Cleared struct {
-	Topics    int      // topics that were deleted, or were gone already
-	TurnedOff []string // settings of the bot that were turned off again
+	Topics   int             // topics that were deleted, or were gone already
+	Restored map[string]bool // settings of the bot, set back to these values
 }
 
 // Clear is the way back from topics: it deletes every topic the store
-// holds, with all its messages, turns off what herdr-push turned on of the
-// bot, and removes the state file. It says through logf what it does.
+// holds, with all its messages, sets the settings of the bot that herdr-push
+// changed back to what they were, and removes the state file. It says
+// through logf what it does.
 //
 // It stops at the first topic it cannot delete. That topic and the ones
 // after it stay in the store for the next try, and the settings of the bot
-// stay on: what deleting a topic does once topic mode is off, nobody has
-// tried.
+// stay as they are: what deleting a topic does once the bot has no topics,
+// nobody has tried.
 //
 // A herdr-push that keeps topics for the same chat must not run meanwhile:
 // it would make them again.
@@ -54,18 +57,27 @@ func Clear(ctx context.Context, bot Clearer, store *Store, logf func(format stri
 			return done, err
 		}
 	}
-	if len(state.TurnedOn) > 0 {
-		settings := strings.Join(state.TurnedOn, ", ")
+	if len(state.Before) > 0 {
+		settings := settingsText(state.Before)
 		call, cancel := context.WithTimeout(ctx, callTimeout)
-		err := bot.DisableTopics(call, state.TurnedOn)
+		err := bot.RestoreTopics(call, state.Before)
 		cancel()
 		if err != nil {
-			return done, fmt.Errorf("topics: %s of the bot could not be turned off again: %w", settings, err)
+			return done, fmt.Errorf("topics: the settings of the bot could not be set back (%s): %w", settings, err)
 		}
-		done.TurnedOff = state.TurnedOn
-		logf("turned off again of the bot: %s", settings)
+		done.Restored = state.Before
+		logf("set back of the bot: %s", settings)
 	}
 	return done, store.Remove()
+}
+
+// settingsText lists settings and their values, in the order of their names.
+func settingsText(settings map[string]bool) string {
+	var parts []string
+	for _, name := range slices.Sorted(maps.Keys(settings)) {
+		parts = append(parts, fmt.Sprintf("%s = %v", name, settings[name]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // remove deletes one topic. A topic that is gone already is deleted. When

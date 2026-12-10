@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -77,57 +76,66 @@ func (t *Telegram) DeleteTopic(ctx context.Context, thread int64) error {
 	return topicErr(t.Call(ctx, methodDeleteTopic, params, nil))
 }
 
-// topicSettings are the settings of the bot that topics need, in the order
-// they are named in: topics in private chats, people who may make and delete
-// topics themselves, and the list of topics at the side.
-//
-// People must be able to delete a topic: no call lists the topics of a chat,
-// so one whose thread got lost can only be removed by hand.
-var topicSettings = []string{"has_topics_enabled", "allows_users_to_create_topics", "has_topic_sidebar"}
+// The settings of the bot that topics need.
+const (
+	settingTopics  = "has_topics_enabled"            // topics in the chat one person has with the bot
+	settingPeople  = "allows_users_to_create_topics" // people may make and delete topics there
+	settingSidebar = "has_topic_sidebar"             // the list of topics at the side
+)
 
-// EnableTopics turns on what topics need of the bot and returns the names of
-// the settings it changed. What is on already is left alone, and nothing is
-// ever turned off.
-func (t *Telegram) EnableTopics(ctx context.Context) ([]string, error) {
+// topicSettings is how herdr-push needs them. Nobody but the bot makes
+// topics: where people may, the Telegram apps put every message that is
+// typed outside a topic into a new topic of its own, and a reply to a
+// notification would not arrive as one.
+var topicSettings = map[string]bool{settingTopics: true, settingPeople: false, settingSidebar: true}
+
+// IsTopicSetting reports whether name is one of the settings of the bot that
+// topics need.
+func IsTopicSetting(name string) bool {
+	_, ok := topicSettings[name]
+	return ok
+}
+
+// EnableTopics sets what is not as topics need it of the bot. It returns the
+// settings it set, each with what it was before, so that RestoreTopics can
+// set them back.
+func (t *Telegram) EnableTopics(ctx context.Context) (map[string]bool, error) {
 	var me map[string]any
 	if err := t.Call(ctx, methodGetMe, map[string]any{}, &me); err != nil {
 		return nil, err
 	}
-	want := map[string]any{}
-	var changed []string
-	for _, name := range topicSettings {
-		if on, _ := me[name].(bool); !on {
-			want[name] = true
-			changed = append(changed, name)
+	on, _ := me[settingTopics].(bool)
+	before, set := map[string]bool{}, map[string]any{}
+	for name, want := range topicSettings {
+		// Turning topics on lets people make topics too, unless the same
+		// call says otherwise. So all three are set then.
+		if was, _ := me[name].(bool); was != want || !on {
+			before[name], set[name] = was, want
 		}
 	}
-	if len(changed) == 0 {
+	if len(set) == 0 {
 		return nil, nil
 	}
-	if err := t.Call(ctx, methodSetSettings, want, nil); err != nil {
+	if err := t.Call(ctx, methodSetSettings, set, nil); err != nil {
 		return nil, err
 	}
-	return changed, nil
+	return before, nil
 }
 
-// IsTopicSetting reports whether name is one of the settings of the bot that
-// topics need.
-func IsTopicSetting(name string) bool { return slices.Contains(topicSettings, name) }
-
-// DisableTopics turns settings of the bot off again that EnableTopics turned
-// on. It takes no other setting.
-func (t *Telegram) DisableTopics(ctx context.Context, settings []string) error {
-	off := map[string]any{}
-	for _, name := range settings {
+// RestoreTopics sets settings of the bot back to what they were before
+// EnableTopics set them. It takes no other setting.
+func (t *Telegram) RestoreTopics(ctx context.Context, before map[string]bool) error {
+	set := map[string]any{}
+	for name, was := range before {
 		if !IsTopicSetting(name) {
 			return fmt.Errorf("telegram: %q is no setting that topics need, so it is left alone", name)
 		}
-		off[name] = false
+		set[name] = was
 	}
-	if len(off) == 0 {
+	if len(set) == 0 {
 		return nil
 	}
-	return t.Call(ctx, methodSetSettings, off, nil)
+	return t.Call(ctx, methodSetSettings, set, nil)
 }
 
 // BotID returns the id of the bot: the number its token starts with, which

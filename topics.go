@@ -93,7 +93,7 @@ func topicsCmd(path, sub string) error {
 		if err != nil {
 			return err
 		}
-		if done.Topics == 0 && len(done.TurnedOff) == 0 {
+		if done.Topics == 0 && len(done.Restored) == 0 {
 			say("nothing to clear: herdr-push remembers no topic here")
 		}
 	}
