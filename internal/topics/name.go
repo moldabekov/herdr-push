@@ -2,6 +2,7 @@ package topics
 
 import (
 	"cmp"
+	"strings"
 	"unicode/utf16"
 
 	"github.com/yatping/herdr-push/internal/herdr"
@@ -20,6 +21,9 @@ const (
 // Name is the name of a terminal's topic, e.g.
 // "⚠️ api / 1 (t7) · claude-code @mbp": what its agent tells, where it is, as
 // a notification's heading says it, what runs in it, and on which machine.
+// host names this machine. A terminal on another machine is named after that
+// one, as herdr calls it, and its address stands without it: vps/t3 reads
+// "ops / 1 (t3) · bash @vps".
 //
 // A name longer than Telegram takes loses the end of its place: the address,
 // the program and the machine tell terminals apart, and stay.
@@ -28,12 +32,16 @@ func Name(t herdr.Terminal, host string) string {
 	if m := marks[t.State]; m != "" {
 		head = m + " "
 	}
+	address := t.Address
+	if machine := notify.Machine(address); machine != "" {
+		host, address = machine, strings.TrimPrefix(address, machine+"/")
+	}
 	tail := " · " + cmp.Or(t.App, t.Program, noProgram) + " @" + host
-	name := head + notify.Place(t.Where, t.Address) + tail
+	name := head + notify.Place(t.Where, address) + tail
 	where := []rune(t.Where)
 	for length(name) > notify.TopicNameMax && len(where) > 0 {
 		where = where[:len(where)-1]
-		name = head + notify.Place(string(where)+cutMark, t.Address) + tail
+		name = head + notify.Place(string(where)+cutMark, address) + tail
 	}
 	return clip(name, notify.TopicNameMax)
 }

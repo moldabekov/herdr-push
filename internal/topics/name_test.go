@@ -28,6 +28,9 @@ func TestATopicIsNamedByStatePlaceProgramAndHost(t *testing.T) {
 		{"a shell", shell, "api / 2 (t8) · zsh @mbp"},
 		{"no program known", herdr.Terminal{Address: "t8", Where: "api / 2"}, "api / 2 (t8) · terminal @mbp"},
 		{"no place known", herdr.Terminal{Address: "t7", Program: "zsh"}, "t7 · zsh @mbp"},
+		{"an agent on another machine", in(herdr.Terminal{Address: "vps/t3", Where: "ops / 1", App: "claude-code"}, "blocked"), "⚠️ ops / 1 (t3) · claude-code @vps"},
+		{"a shell on another machine", herdr.Terminal{Address: "vps/t3", Where: "ops / 1", Program: "bash"}, "ops / 1 (t3) · bash @vps"},
+		{"another machine, no place known", herdr.Terminal{Address: "vps/t3", Program: "zsh"}, "t3 · zsh @vps"},
 	} {
 		if got := Name(c.term, "mbp"); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)

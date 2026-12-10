@@ -254,7 +254,7 @@ Otherwise nothing is pressed, and you get the screen as it is now, in a message 
 
 ## Topics
 
-With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split.
+With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split, on this machine and on the others herdr reaches.
 
 ```toml
 [[notify]]
@@ -270,7 +270,7 @@ A topic is named after its terminal, for example `⚠️ api / 1 (t7) · claude-
 - a mark for what its agent tells: ⚠️ it waits for you, ❌ an error, ⏳ at work, ✅ a finished turn. An agent that idles has no mark, and neither has a terminal without an agent.
 - the space and the tab, and the address of the terminal
 - the agent, or else the program that runs in front, by the name herdr gives it. That name is the system's: Claude Code that herdr does not know as an agent is named by its version number.
-- the machine: its host name up to the first dot
+- the machine: its host name up to the first dot. A terminal on another machine has the name herdr gives that machine, and its address stands without it: `vps/t3` reads `ops / 1 (t3) · bash @vps`.
 
 The name follows the terminal. It changes once the terminal has read the same way for three seconds, so a quick command in a shell renames nothing, and a topic is renamed once in ten seconds at most.
 
@@ -280,15 +280,15 @@ What it does to your chat and your bot:
 
 - **It changes settings of the bot.** When it starts, herdr-push sets three of them as it needs them: topics in the chat with the bot on (`has_topics_enabled`), the list of topics at the side on (`has_topic_sidebar`), and the right of people to make and delete topics there off (`allows_users_to_create_topics`). Where people may make topics, the Telegram apps put every message you type outside a topic into a new topic of its own, and a reply to a notification would not arrive as one. herdr-push remembers what each setting was before. Telegram's terms for bot developers put a fee on purchases with Telegram Stars in a bot that has topics; herdr-push sells nothing.
 - **It deletes topics, with every message in them.** That cannot be undone. A topic goes when its terminal has ended: herdr said that it finished or was removed, a list of all terminals came without it, or another terminal has its address. A lost connection to herdr deletes nothing.
+- **A terminal on another machine keeps its topic when a list comes without it.** The link to that machine may be down, and what herdr lists then is not known. Such a topic goes only when herdr says that the terminal ended, or when another terminal has its address. So it can stay after a terminal that ended while herdr-push did not run, or while the link was down. The log names every terminal that is in no list. To remove such a topic, delete it as said below, or run `herdr-push topics clear` and start again.
 - **It remembers its topics in a file:** `~/.local/state/herdr-push/topics-<bot id>-<chat id>.json`, or under `$XDG_STATE_HOME`, readable by you alone. Telegram cannot list the topics of a chat, so this file is all herdr-push knows of them. Without it, herdr-push makes every topic again, and the earlier ones stay until you delete them by hand.
 - **You cannot delete a topic yourself** while people may not make topics. To remove one that herdr-push does not know, allow it for the moment in [@BotFather](https://t.me/BotFather), in the settings of the bot, delete the topic, and disallow it again. A topic of a terminal that you delete this way is made again when the terminal next changes its name.
 - **A topic can exist twice.** When Telegram makes a topic and its answer does not arrive, herdr-push asks again and remembers the second one. The first stays until you delete it.
-- **Telegram sees the names.** Where each terminal is, what runs in front of it and the name of your machine go to Telegram as soon as they change, for every tab, also with `screen_lines = 0`.
+- **Telegram sees the names.** Where each terminal is, what runs in front of it, the name of your machine and the names herdr has for your other machines go to Telegram as soon as they change, for every tab, also with `screen_lines = 0`.
 
 Not every terminal gets a topic:
 
 - A terminal that an agent started for a job (`hc run`) has no tab in the window, and gets none.
-- Terminals on other machines get none yet. Whether herdr still lists them when the link to their machine drops is not known, and a dropped link must not delete topics.
 - A terminal that herdr gives no creation time gets none, and the log says so: it could not be told from the next terminal at its address.
 - The herdr TUI does not say which terminals there are. With the TUI alone, topics are off and the log says so.
 

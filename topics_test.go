@@ -24,10 +24,15 @@ import (
 	"github.com/yatping/herdr-push/internal/topics"
 )
 
+// firstThread is the topic the first createForumTopic of a botAPI makes;
+// each one after it gets the next number.
+const firstThread = 777
+
 // botAPI is a Bot API that takes every call about topics and records it.
 type botAPI struct {
-	mu    sync.Mutex
-	calls []string
+	mu     sync.Mutex
+	calls  []string
+	topics int // topics that were made
 }
 
 func (b *botAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,12 +47,16 @@ func (b *botAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Lock()
 	b.calls = append(b.calls, call)
+	thread := firstThread + b.topics
+	if method == "createForumTopic" {
+		b.topics++
+	}
 	b.mu.Unlock()
 	switch method {
 	case "getMe":
 		fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true}}`)
 	case "createForumTopic":
-		fmt.Fprint(w, `{"ok":true,"result":{"message_thread_id":777,"name":"x"}}`)
+		fmt.Fprintf(w, `{"ok":true,"result":{"message_thread_id":%d,"name":"x"}}`, thread)
 	default:
 		fmt.Fprint(w, `{"ok":true,"result":true}`)
 	}
@@ -145,7 +154,7 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	g := newTopicsRig(t)
 	core := &herdr.Core{HC: fakeHC(t,
 		threeTerminals,
-		"sleep 2", // the topic of the tab is made meanwhile
+		"sleep 2.5", // the topics of the two tabs are made meanwhile
 		hcEvent("t2", "labels", `{"labels":{"where":"api / 1","herdr.tab":"b1"}}`),
 		hcEvent("t1", "foreground", `{"name":"make","pid":31,"cwd":"/w/api","argv":["make"]}`),
 		"sleep 0.3",
@@ -157,7 +166,7 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
 
 	deadline := time.Now().Add(20 * time.Second)
-	for !slices.Contains(g.api.asked(), "deleteForumTopic 777") {
+	for !slices.Contains(g.api.asked(), fmt.Sprintf("deleteForumTopic %d", firstThread)) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the topic of the finished terminal was never deleted; asked %q\nlog:\n%s", g.api.asked(), g.log)
 		}
@@ -166,22 +175,24 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	want := []string{
 		"getMe", "setMySettings",
 		"createForumTopic api / 1 (t1) · zsh @" + shortHost(os.Hostname()),
-		"deleteForumTopic 777",
+		"createForumTopic ops / 1 (t3) · bash @vps",
+		fmt.Sprintf("deleteForumTopic %d", firstThread),
 	}
 	if got := g.api.asked(); !slices.Equal(got, want) {
 		t.Errorf("asked %q\n want %q", got, want)
 	}
 	// The state file is where the README says, and holds what is left.
 	store := &topics.Store{Path: filepath.Join(os.Getenv("XDG_STATE_HOME"), "herdr-push", "topics-123456-42.json")}
-	state := topics.State{Topics: []topics.Topic{{ID: "wait"}}}
-	for deadline := time.Now().Add(5 * time.Second); len(state.Topics) != 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	var state topics.State
+	for deadline := time.Now().Add(5 * time.Second); len(state.Topics) != 1 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		var err error
 		if state, err = store.Load(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(state.Topics) != 0 || len(state.Before) != 3 {
-		t.Errorf("the state file holds %+v, want no topic and what the three settings were before", state)
+	left := []topics.Topic{{ID: "core/vps/t3@1765000000003", Thread: firstThread + 1, Name: "ops / 1 (t3) · bash @vps"}}
+	if !slices.Equal(state.Topics, left) || len(state.Before) != 3 {
+		t.Errorf("the state file holds %+v, want the topic of the tab on the other machine and what the three settings were before", state)
 	}
 	if _, err := os.Stat(store.Path); err != nil {
 		t.Errorf("no state file at %s: %v", store.Path, err)
