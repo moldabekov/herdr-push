@@ -24,6 +24,10 @@ const (
 	// renameEvery is the least time between two renames of one topic. A
 	// terminal can change faster than anyone reads its name.
 	renameEvery = 10 * time.Second
+	// settleFor is how long a terminal must read the same way before its
+	// topic is renamed. A quick command in a shell is over before anyone
+	// reads its name.
+	settleFor = 3 * time.Second
 	// createEvery is the least time between two creations, so that a start
 	// with many terminals does not run into Telegram's limits.
 	createEvery = time.Second
@@ -58,6 +62,7 @@ type Keeper struct {
 	have    map[string]Topic          // by ID: the topics there are
 	ended   map[string]bool           // by ID: terminals that have ended
 	renamed map[string]time.Time      // by ID: when the topic was last renamed
+	since   map[string]time.Time      // by ID: since when the terminal reads as it does now
 	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
 	warned  map[string]bool           // terminal keys a warning was logged for
 	created time.Time                 // when a topic was last made
@@ -77,8 +82,8 @@ func Open(bot Bot, store *Store, host string, logf func(format string, args ...a
 		Bot: bot, Store: store, Host: host, Logf: logf,
 		terms: map[string]herdr.Terminal{}, at: map[string]string{}, have: map[string]Topic{},
 		ended: map[string]bool{}, renamed: map[string]time.Time{}, refused: map[string]time.Time{},
-		warned: map[string]bool{},
-		wake:   make(chan struct{}, 1),
+		since: map[string]time.Time{}, warned: map[string]bool{},
+		wake: make(chan struct{}, 1),
 	}
 	for _, t := range stored {
 		k.have[t.ID] = t
@@ -192,6 +197,9 @@ func (k *Keeper) see(t herdr.Terminal) {
 			delete(k.at, key) // nobody with a topic lives here any more
 		}
 		return
+	}
+	if old, followed := k.terms[id]; !followed || Name(old, k.Host) != Name(t, k.Host) {
+		k.since[id] = k.now()
 	}
 	k.at[key] = id
 	k.terms[id] = t
@@ -381,6 +389,7 @@ func (k *Keeper) forget(id string) {
 	delete(k.ended, id)
 	delete(k.renamed, id)
 	delete(k.refused, id)
+	delete(k.since, id)
 	delete(k.have, id)
 }
 
@@ -409,7 +418,8 @@ func (k *Keeper) creation(now time.Time) (*job, time.Duration) {
 }
 
 // rename returns the rename of a topic whose terminal reads differently by
-// now, or in how long the next one may be renamed. k.mu is held.
+// now and has done so for a while, or in how long the next one may be
+// renamed. k.mu is held.
 func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
 	var due []string
 	var soonest time.Duration
@@ -420,7 +430,8 @@ func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
 		if !has || topic.Name == Name(t, k.Host) {
 			continue
 		}
-		if left := max(renameEvery-now.Sub(k.renamed[id]), k.refused[id].Sub(now)); left > 0 {
+		left := max(renameEvery-now.Sub(k.renamed[id]), settleFor-now.Sub(k.since[id]), k.refused[id].Sub(now))
+		if left > 0 {
 			soonest = sooner(soonest, left)
 			continue
 		}

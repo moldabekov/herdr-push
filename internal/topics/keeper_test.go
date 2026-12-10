@@ -246,25 +246,55 @@ func TestATopicIsRenamedWhenItsTerminalChanges(t *testing.T) {
 	same(t, "asked again", g.allDue(), nil)
 }
 
+func TestATopicIsRenamedOnlyOnceItsNewNameHasStood(t *testing.T) {
+	g := newRig(t)
+	term := tab("t7", 1, "api / 1")
+	g.k.Seen(term)
+	g.allDue()
+	g.later(time.Hour)
+	// A quick command: what it would name the topic is over before anyone reads it.
+	quick := term
+	quick.Program, quick.OwnFront = "ls", false
+	g.k.Seen(quick)
+	same(t, "at once", g.settle(), nil)
+	if _, wait := g.k.step(context.Background()); wait != settleFor {
+		t.Errorf("the rename is due in %s, want %s", wait, settleFor)
+	}
+	g.later(time.Second)
+	g.k.Seen(term)
+	g.later(time.Hour)
+	same(t, "after the quick command", g.allDue(), nil)
+	// A program that stays.
+	long := term
+	long.Program, long.OwnFront = "make", false
+	g.k.Seen(long)
+	g.later(settleFor - time.Second)
+	g.k.Seen(long) // seen again, reading the same: the wait does not start over
+	same(t, "too early", g.settle(), nil)
+	g.later(time.Second)
+	same(t, "once it has stood", g.settle(), []string{"rename 101 api / 1 (t7) · make @mbp"})
+}
+
 func TestRenamesOfOneTopicAreSpacedAndTheLastNameWins(t *testing.T) {
 	g := newRig(t)
 	term := tab("t7", 1, "api / 1")
 	term.App = "pi"
 	g.k.Seen(term)
 	g.allDue()
-	for _, state := range []string{"working", "blocked", "done"} {
+	term.State = "working"
+	g.k.Seen(term)
+	g.later(settleFor)
+	same(t, "the first change", g.settle(), []string{"rename 101 ⏳ api / 1 (t7) · pi @mbp"})
+	for _, state := range []string{"blocked", "done"} {
+		g.later(time.Second)
 		term.State = state
 		g.k.Seen(term)
-		if state == "working" {
-			same(t, "the first change", g.settle(), []string{"rename 101 ⏳ api / 1 (t7) · pi @mbp"})
-		}
-		g.later(time.Second)
 	}
 	same(t, "within the pause", g.settle(), nil)
-	if _, wait := g.k.step(context.Background()); wait != renameEvery-3*time.Second {
-		t.Errorf("the next rename is due in %s, want %s", wait, renameEvery-3*time.Second)
+	if _, wait := g.k.step(context.Background()); wait != renameEvery-2*time.Second {
+		t.Errorf("the next rename is due in %s, want %s", wait, renameEvery-2*time.Second)
 	}
-	g.later(renameEvery)
+	g.later(renameEvery - 2*time.Second)
 	same(t, "after the pause", g.settle(), []string{"rename 101 ✅ api / 1 (t7) · pi @mbp"})
 }
 
@@ -342,6 +372,7 @@ func TestARestartFindsItsTopicsInTheStore(t *testing.T) {
 func TestATopicFromTheStoreGetsTheNameItsTerminalHasNow(t *testing.T) {
 	g := newRig(t, Topic{ID: "core/t7@1", Thread: 555, Name: "⏳ api / 1 (t7) · pi @mbp"})
 	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1")})
+	same(t, "at once", g.settle(), nil) // what runs there at the start may be over in a moment
 	same(t, "asked", g.allDue(), []string{"rename 555 api / 1 (t7) · zsh @mbp"})
 }
 
@@ -388,7 +419,9 @@ func TestATopicDeletedByHandIsMadeAgain(t *testing.T) {
 	g.bot.fail = []error{fmt.Errorf("%w: gone", notify.ErrNoTopic)}
 	term.State, term.App = "blocked", "pi"
 	g.k.Seen(term)
-	same(t, "asked", g.settle(), []string{"rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
+	g.later(settleFor)
+	g.k.step(context.Background()) // the rename, and no more
+	same(t, "asked", g.bot.asked(), []string{"rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
 	if _, ok := g.k.Thread("core", "t7"); ok {
 		t.Error("the topic that is gone is still handed out")
 	}
@@ -499,7 +532,7 @@ func TestARefusedRenameDoesNotHoldTheOtherTopicsBack(t *testing.T) {
 	term.State, term.App = "blocked", "pi"
 	g.k.Seen(term)
 	g.k.Seen(tab("t8", 2, "api / 2"))
-	g.later(createEvery)
+	g.later(settleFor)
 	same(t, "asked", g.settle(), []string{"create api / 2 (t8) · zsh @mbp", "rename 101 ⚠️ api / 1 (t7) · pi @mbp"})
 	if _, wait := g.k.step(context.Background()); wait != retryMost {
 		t.Errorf("the rename is tried again in %s, want %s", wait, retryMost)
