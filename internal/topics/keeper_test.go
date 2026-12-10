@@ -215,10 +215,88 @@ func TestNoTopicForATerminalWithoutACreationTime(t *testing.T) {
 	}
 }
 
-func TestNoTopicForATerminalOfAnotherMachine(t *testing.T) {
+// missedIn counts the lines of a log that say a terminal is in no list.
+func missedIn(log string) int {
+	return strings.Count(log, "is not in herdr's list")
+}
+
+func TestATerminalOfAnotherMachineGetsATopicNamedAfterItsMachine(t *testing.T) {
 	g := newRig(t)
-	g.k.Seen(tab("vps/t3", 4, "api / 1"))
+	g.k.Seen(tab("vps/t3", 4, "ops / 1"))
+	same(t, "asked", g.allDue(), []string{"create ops / 1 (t3) · zsh @vps"})
+	if thread, ok := g.k.Thread("core", "vps/t3"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want the topic that was made", thread, ok)
+	}
+}
+
+// The link to another machine can drop, and what herdr lists then is not
+// known. A deleted topic cannot be brought back. So a list that lacks a
+// terminal of another machine ends nothing there.
+func TestAListWithoutATerminalOfAnotherMachineDeletesNoTopic(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("vps/t3", 2, "ops / 1")})
+	g.allDue()
+	rest := []herdr.Terminal{tab("t8", 3, "api / 2")}
+	g.k.Listed("core", rest)
+	same(t, "asked", g.allDue(), []string{"delete 101", "create api / 2 (t8) · zsh @mbp"})
+	if thread, ok := g.k.Thread("core", "vps/t3"); !ok || thread != 102 {
+		t.Errorf("Thread = %d, %v, want the topic of the terminal on the other machine", thread, ok)
+	}
+	if log := g.log(); missedIn(log) != 1 || !strings.Contains(log, "core/vps/t3") || !strings.Contains(log, "link to vps") {
+		t.Errorf("want one line that says which terminal is missing and why its topic stays, got %q", log)
+	}
+	g.k.Listed("core", rest)
 	same(t, "asked", g.allDue(), nil)
+	if n := missedIn(g.log()); n != 1 {
+		t.Errorf("the missing terminal was logged %d times, want once", n)
+	}
+}
+
+func TestATerminalOfAnotherMachineThatComesBackAndGoesAgainIsLoggedAgain(t *testing.T) {
+	g := newRig(t)
+	far := tab("vps/t3", 2, "ops / 1")
+	g.k.Listed("core", []herdr.Terminal{far})
+	g.allDue()
+	g.k.Listed("core", nil)
+	g.k.Listed("core", []herdr.Terminal{far})
+	g.k.Listed("core", nil)
+	same(t, "asked", g.allDue(), nil)
+	if n := missedIn(g.log()); n != 2 {
+		t.Errorf("the missing terminal was logged %d times, want once each time it went", n)
+	}
+}
+
+func TestATopicOfAnotherMachineInTheStoreOutlivesAStartWithoutItsTerminal(t *testing.T) {
+	g := newRig(t,
+		Topic{ID: "core/t7@1", Thread: 555, Name: "api / 1 (t7) · zsh @mbp"},
+		Topic{ID: "core/vps/t3@2", Thread: 556, Name: "ops / 1 (t3) · zsh @vps"})
+	g.k.Listed("core", nil)
+	same(t, "asked", g.allDue(), []string{"delete 555"})
+	// The link is back: the terminal is listed again, and has its topic.
+	g.k.Listed("core", []herdr.Terminal{tab("vps/t3", 2, "ops / 1")})
+	same(t, "asked", g.allDue(), nil)
+	if thread, ok := g.k.Thread("core", "vps/t3"); !ok || thread != 556 {
+		t.Errorf("Thread = %d, %v, want the topic from the store", thread, ok)
+	}
+}
+
+func TestHerdrSayingSoEndsATerminalOfAnotherMachine(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("vps/t3", 4, "ops / 1"))
+	g.allDue()
+	g.k.Ended("core", "vps/t3")
+	same(t, "asked", g.allDue(), []string{"delete 101"})
+}
+
+func TestAnotherTerminalAtItsAddressEndsATerminalOfAnotherMachine(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("vps/t3", 4, "ops / 1"))
+	g.allDue()
+	g.k.Listed("core", []herdr.Terminal{tab("vps/t3", 9, "ops / 1")})
+	same(t, "asked", g.allDue(), []string{"delete 101", "create ops / 1 (t3) · zsh @vps"})
+	if n := missedIn(g.log()); n != 0 {
+		t.Errorf("a terminal whose address went to another was logged as missing: %q", g.log())
+	}
 }
 
 func TestTopicsAreMadeInTheOrderOfTheirPlaces(t *testing.T) {

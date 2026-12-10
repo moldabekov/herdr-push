@@ -49,7 +49,9 @@ const (
 //
 // Deleting a topic cannot be undone, so a terminal counts as ended only when
 // herdr said so, when a list of all terminals arrived without it, or when
-// another terminal has its address. A stream that is lost ends nothing.
+// another terminal has its address. A stream that is lost ends nothing. For
+// a terminal on another machine a list without it ends nothing either: the
+// link to that machine may be down.
 type Keeper struct {
 	Bot   Bot
 	Store *Store
@@ -70,7 +72,7 @@ type Keeper struct {
 	renamed map[string]time.Time      // by ID: when the topic was last renamed
 	since   map[string]time.Time      // by ID: since when the terminal reads as it does now
 	refused map[string]time.Time      // by ID: Telegram refused a call about the topic; none before this
-	warned  map[string]bool           // terminal keys a warning was logged for
+	warned  map[string]bool           // terminal keys and IDs a warning was logged for
 	created time.Time                 // when a topic was last made
 	hold    time.Time                 // nothing is asked of Telegram before this
 	failed  int                       // calls that failed in a row
@@ -133,24 +135,30 @@ func (k *Keeper) nudge() {
 }
 
 // wanted reports whether a terminal gets a topic: a tab of the window, on
-// this machine. hc lists the terminals of other machines too. What it says
-// of them when the link to their machine drops is not known, and a link that
-// drops must not look like terminals that ended.
+// this machine or on another one that herdr reaches.
 func wanted(t herdr.Terminal) bool {
-	return t.Window && notify.Machine(t.Address) == ""
+	return t.Window
 }
 
 // Listed takes every live terminal of a source. A terminal of that source
-// that is known, from the stream or from the store, and not listed has ended.
+// on this machine that is known, from the stream or from the store, and not
+// listed has ended.
 func (k *Keeper) Listed(source string, all []herdr.Terminal) {
 	k.mu.Lock()
-	listed := map[string]bool{}
+	listed, lives := map[string]bool{}, map[string]bool{}
 	for _, t := range all {
-		listed[t.ID()] = true
+		listed[t.ID()], lives[t.Key()] = true, true
 	}
 	for _, id := range k.known() {
-		if strings.HasPrefix(id, source+"/") && !listed[id] {
+		if !strings.HasPrefix(id, source+"/") || listed[id] {
+			continue
+		}
+		key := keyOf(id)
+		switch machine := notify.Machine(strings.TrimPrefix(key, source+"/")); {
+		case machine == "":
 			k.ended[id] = true
+		case !lives[key]: // else another terminal has its address: see ends it
+			k.missed(id, machine)
 		}
 	}
 	for _, t := range all {
@@ -158,6 +166,18 @@ func (k *Keeper) Listed(source string, all []herdr.Terminal) {
 	}
 	k.mu.Unlock()
 	k.nudge()
+}
+
+// missed logs, once each time it happens, that a terminal on another machine
+// is in no list. hc lists the terminals of other machines; what it says of
+// them while the link to their machine is down is not known, and a link that
+// drops must not look like terminals that ended. k.mu is held.
+func (k *Keeper) missed(id, machine string) {
+	if k.warned[id] {
+		return
+	}
+	k.warned[id] = true
+	k.logf("topics: %s is not in herdr's list. Its topic stays, because the link to %s may be down and a deleted topic cannot be brought back", keyOf(id), machine)
 }
 
 // known returns the ID of every terminal that is followed or has a topic.
@@ -214,7 +234,8 @@ func (k *Keeper) see(t herdr.Terminal) {
 	}
 	k.at[key] = id
 	k.terms[id] = t
-	delete(k.ended, id) // it lives: herdr may start a terminal again
+	delete(k.ended, id)  // it lives: herdr may start a terminal again
+	delete(k.warned, id) // and it is missed anew when it is next in no list
 }
 
 // Ended takes that the terminal at an address finished or was removed.
