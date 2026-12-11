@@ -50,6 +50,11 @@ type Message struct {
 	// read alike by an oversight. It never leaves in a webhook, which has
 	// the address in a field of its own.
 	Alone bool `json:"-"`
+	// Rev names the status of the agent that the message tells, see
+	// watch.Watcher.Agent: a later status of one agent has a higher one.
+	// Zero when whoever built the message knows none. It never leaves in a
+	// webhook.
+	Rev uint64 `json:"-"`
 }
 
 // Place names where an agent runs: its space and tab, then what tells it
@@ -467,7 +472,7 @@ func (t *Telegram) sendPlain(ctx context.Context, p plain) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, "")
+	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, "", 0)
 	return res.MessageID, nil
 }
 

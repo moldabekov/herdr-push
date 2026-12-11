@@ -978,3 +978,57 @@ func TestAHeadingKeepsItsNameThoughATwinAppearsWhileTheMessageIsSent(t *testing.
 		t.Errorf("the heading reads %q, want %q", h[note], fromHere)
 	}
 }
+
+// handOver gives the bot a finished turn of t7 for a status older than the
+// one the agent has now, as the watcher does when it sends one again.
+func handOver(g *rig) (edits int, err error) {
+	g.t.Helper()
+	a, rev, ok := g.w.Agent("core/t7")
+	if !ok || rev < 2 {
+		g.t.Fatalf("the agent has revision %d, want one with a status before it", rev)
+	}
+	before := len(g.bot.edits())
+	_, err = g.r.Bot.Send(context.Background(), notify.Message{
+		Event: "done", Source: a.Source, Address: a.Address, App: a.App, Where: a.Where,
+		Screen: "All tests pass.", Full: "All tests pass.", Alone: true, Rev: rev - 1,
+	})
+	return len(g.bot.edits()) - before, err
+}
+
+// The watcher says with every notification which status it tells. So a
+// finished turn of before a prompt, sent again late, leaves that prompt as
+// it is.
+func TestAnOldFinishedTurnLeavesAPromptOfTheWatcherAsItIs(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working") // so that the prompt is not the first status of the agent
+	note := g.asks(askLs)
+	edits, err := handOver(g)
+	if !errors.Is(err, notify.ErrOutdated) || edits != 0 {
+		t.Fatalf("err %v and %d changes, want ErrOutdated and none", err, edits)
+	}
+	g.do(tap(1, 123, "key:1", note))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want the prompt to answer still", keys)
+	}
+}
+
+// Read sends a prompt of its own, and that message is the one that answers
+// from then on. It says which status it shows too.
+func TestAnOldFinishedTurnLeavesAPromptThatReadSentAsItIs(t *testing.T) {
+	g := newRichRig(t)
+	g.becomes("working") // so that the prompt is not the first status of the agent
+	note := g.asks(askLs)
+	g.do(tap(1, 123, "read", note))
+	fresh := g.bot.lastID()
+	if fresh == note {
+		t.Fatal("Read sent no message of its own")
+	}
+	edits, err := handOver(g)
+	if !errors.Is(err, notify.ErrOutdated) || edits != 0 {
+		t.Fatalf("err %v and %d changes, want ErrOutdated and none", err, edits)
+	}
+	g.do(tap(2, 123, "key:2", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: 2" {
+		t.Errorf("keys = %q, want the fresh prompt to answer still", keys)
+	}
+}

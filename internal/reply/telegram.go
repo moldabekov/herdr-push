@@ -721,11 +721,13 @@ func (t *Telegram) whole(ctx context.Context, s seen) (string, error) {
 }
 
 // about returns a message about an agent that asks nothing of the person.
-func (t *Telegram) about(a herdr.Agent, screen string) notify.Message {
+func (t *Telegram) about(s seen, screen string) notify.Message {
+	a := s.agent
 	return notify.Message{
 		Event: "look", Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Screen: screen,
 		Alone: notify.Alone(a, t.Watcher.Agents()),
+		Rev:   s.rev,
 	}
 }
 
@@ -761,7 +763,7 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+changedMeanwhile)
 		return
 	}
-	m := t.about(a, screen)
+	m := t.about(s, screen)
 	if s.waits() {
 		m.Event = "blocked"
 	}
@@ -819,7 +821,7 @@ func (t *Telegram) showUnseen(ctx context.Context, replyTo int64, s seen) {
 		t.say(ctx, replyTo, screensOff+"\n"+changedMeanwhile)
 		return
 	}
-	m := t.about(a, "")
+	m := t.about(s, "")
 	m.Event = "blocked"
 	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()

@@ -507,10 +507,103 @@ func TestWhatArrivesWhileAFinishedTurnWaitsIsNotPassedOver(t *testing.T) {
 func TestOnlyTheLastRewrittenMessagesAreRemembered(t *testing.T) {
 	var c chat
 	for id := int64(1); id <= keepRewritten+1; id++ {
-		c.rewrote(id)
-		c.rewrote(id) // a message that became a finished turn twice is one message
+		c.rewrote(id, 0)
+		c.rewrote(id, 0) // a message that became a finished turn twice is one message
 	}
 	if c.wasRewritten(1) || !c.wasRewritten(2) || !c.wasRewritten(keepRewritten+1) || len(c.rewritten) != keepRewritten {
 		t.Errorf("after %d messages %d are remembered: 1 %v, 2 %v", keepRewritten+1, len(c.rewritten), c.wasRewritten(1), c.wasRewritten(2))
+	}
+}
+
+// told is a message of about, for the revision of the status it tells.
+func told(t *testing.T, event, name string, rev uint64) Message {
+	t.Helper()
+	m := about(t, event, name)
+	if event == "done" {
+		m = done(t)
+	}
+	m.Rev = rev
+	return m
+}
+
+// A finished turn that Telegram failed to take is sent again later. The
+// agent may ask something new meanwhile. The old turn must not be written
+// into that prompt: its choices would go while the agent still waits. It is
+// not told at all, for "is done" after "needs you" would be false.
+func TestAFinishedTurnSentAgainDoesNotOverwriteAPromptThatCameSince(t *testing.T) {
+	bot, api := richly(t)
+	chatting(api)
+	send(t, bot, told(t, "blocked", "bash", 5))
+	numbered := api.reply
+	api.mu.Lock()
+	api.reply = func(method string) (int, string) {
+		if method == methodEditText {
+			return http.StatusBadGateway, "bad gateway"
+		}
+		return numbered(method)
+	}
+	api.mu.Unlock()
+	if _, err := bot.Send(context.Background(), told(t, "done", "done", 7)); err == nil {
+		t.Fatal("the finished turn arrived, want it to fail once")
+	}
+	api.mu.Lock()
+	api.reply = numbered
+	api.mu.Unlock()
+	send(t, bot, told(t, "blocked", "bash", 9)) // the agent asks again
+	edits, posts := api.count(methodEditText), api.count(methodSendRich)
+	_, err := bot.Send(context.Background(), told(t, "done", "done", 7)) // the turn of before, sent again
+	if !errors.Is(err, ErrOutdated) {
+		t.Errorf("err = %v, want ErrOutdated", err)
+	}
+	if api.count(methodEditText) != edits || api.count(methodSendRich) != posts {
+		t.Errorf("after %v, want no change and no new message: the newest message of the agent is a prompt it still asks", api.methods())
+	}
+}
+
+// What a message tells may be as new as the turn: a look taken after the
+// turn ended. The turn is still written into it.
+func TestAFinishedTurnIsWrittenIntoAMessageThatIsAsNewAsItIs(t *testing.T) {
+	bot, api := richly(t)
+	chatting(api)
+	if _, err := bot.Post(context.Background(), told(t, "look", "done", 7), 0); err != nil {
+		t.Fatal(err)
+	}
+	if sent := send(t, bot, told(t, "done", "done", 7)); sent.ID != "1" || api.count(methodEditText) != 1 {
+		t.Errorf("sent %+v by %v, want message 1 changed", sent, api.methods())
+	}
+}
+
+// A message that took a finished turn tells that turn from then on. An
+// older turn that arrives late must not replace it.
+func TestAnOlderFinishedTurnDoesNotReplaceANewerOne(t *testing.T) {
+	bot, api := richly(t)
+	chatting(api)
+	send(t, bot, told(t, "blocked", "bash", 5))
+	send(t, bot, told(t, "done", "done", 8)) // written into the prompt's message
+	edits := api.count(methodEditText)
+	_, err := bot.Send(context.Background(), told(t, "done", "done", 6))
+	if !errors.Is(err, ErrOutdated) || api.count(methodEditText) != edits || api.count(methodSendRich) != 1 {
+		t.Errorf("err %v after %v, want ErrOutdated and nothing sent", err, api.methods())
+	}
+}
+
+// A message without a revision comes from someone who does not know one.
+// It is told as before there were revisions.
+func TestAFinishedTurnWithoutARevisionIsWrittenAsBefore(t *testing.T) {
+	bot, api := richly(t)
+	chatting(api)
+	send(t, bot, told(t, "blocked", "bash", 9))
+	if sent := send(t, bot, done(t)); sent.ID != "1" || api.count(methodEditText) != 1 {
+		t.Errorf("sent %+v by %v, want message 1 changed", sent, api.methods())
+	}
+}
+
+func TestTheRevisionOfAMessageNeverLeavesInAWebhook(t *testing.T) {
+	raw, err := json.Marshal(Message{Event: "done", Address: "t7", Rev: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(raw)), "rev") {
+		t.Errorf("the message leaves as %s", raw)
 	}
 }
