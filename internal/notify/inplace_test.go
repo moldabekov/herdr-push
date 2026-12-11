@@ -93,9 +93,9 @@ func TestAFinishedTurnUpdatesTheAgentsLastMessage(t *testing.T) {
 		t.Errorf("message %v is changed with media %s and %d files; want message 1 with a new picture", c.params["message_id"], media, len(c.files))
 	}
 	// The buttons of the prompt go. The agent takes text now, so the
-	// message has the button that asks for it.
-	if got := pressable(c); got != DataInput {
-		t.Errorf("the buttons do %q, want %q alone", got, DataInput)
+	// message has the button that asks for it, and Read.
+	if got := pressable(c); got != inputAndRead {
+		t.Errorf("the buttons do %q, want %q", got, inputAndRead)
 	}
 	if sent.ID != "1" || sent.Photo != "redrawn" || !strings.Contains(sent.Body, "main.go is a minimal Go program.") {
 		t.Errorf("what is kept of the message: %+v", sent)

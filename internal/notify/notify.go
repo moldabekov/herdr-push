@@ -483,12 +483,26 @@ func PromptLines(configured int) int {
 	return max(configured, MinPromptLines)
 }
 
-// DataInput is what a tap on Input sends back.
-const DataInput = "input"
+// What a tap on Input and a tap on Read send back.
+const (
+	DataInput = "input"
+	DataRead  = "read"
+)
 
-// InputRow is the buttons of a message about an agent that takes text: one,
-// which asks the person for the text to send it.
-func InputRow() [][]Button { return [][]Button{{{Text: "✏️ Input", Data: DataInput}}} }
+// readButton reads the screen of the agent again, as /read does.
+func readButton() Button { return Button{Text: "📄 Read", Data: DataRead} }
+
+// takesText is the buttons of a message about an agent that takes text, in
+// one row: Input, which asks the person for the text to send it, and Read
+// when the message shows a screen. Without a screen in the message, screens
+// are not read here and Read could only say so.
+func takesText(m Message) [][]Button {
+	row := []Button{{Text: "✏️ Input", Data: DataInput}}
+	if m.Screen != "" {
+		row = append(row, readButton())
+	}
+	return [][]Button{row}
+}
 
 // rowsOf returns the buttons of a notification, when a reply may act on its
 // agent: the choices of a prompt, and Input under every other message.
@@ -502,7 +516,7 @@ func rowsOf(m Message, answers bool) [][]Button {
 	case m.Event == "blocked":
 		return Buttons(m)
 	}
-	return InputRow()
+	return takesText(m)
 }
 
 // Buttons for a blocked agent: one per numbered option read from its screen,
@@ -520,7 +534,7 @@ func Buttons(m Message) [][]Button {
 	}
 	last := []Button{{Text: "⎋ Esc", Data: "key:esc"}}
 	if m.Screen != "" {
-		last = append(last, Button{Text: "📄 Read", Data: "read"})
+		last = append(last, readButton())
 	}
 	return append(rows, last)
 }

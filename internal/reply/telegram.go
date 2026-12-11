@@ -621,7 +621,7 @@ When it asks something: tap a choice, or reply with its number.
 In a reply:
 /type your text — type text into what it asks, and press Enter
 /keys esc · /keys down enter · /keys ctrl+c — press keys
-/read — show its screen now
+/read — show its screen now, as 📄 Read does
 Anywhere:
 /agents — list agents and their state
 Only the newest message that shows what an agent asks can answer it, once. /read gives a new one.`
@@ -882,7 +882,7 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		return
 	}
 	switch {
-	case c.Data == "read":
+	case c.Data == notify.DataRead:
 		t.answerTap(ctx, c, "")
 		t.show(ctx, note, s)
 	case !t.Bot.Answers(s.agent.Address):

@@ -285,8 +285,8 @@ func TestReadOfAnAgentThatDoesNotWaitShowsItsScreenWithoutChoices(t *testing.T) 
 	if !strings.HasPrefix(text, "<h3>👀 api / 1 · claude-code</h3>") || !strings.Contains(text, "<details open>") {
 		t.Errorf("Read sent %q", text)
 	}
-	if g.bot.buttons() != notify.DataInput || g.bot.last()[filesSent] != float64(1) {
-		t.Errorf("buttons %q, files %v; want a picture and Input alone", g.bot.buttons(), g.bot.last()[filesSent])
+	if g.bot.buttons() != inputAndRead || g.bot.last()[filesSent] != float64(1) {
+		t.Errorf("buttons %q, files %v; want a picture, Input and Read", g.bot.buttons(), g.bot.last()[filesSent])
 	}
 }
 
@@ -299,7 +299,7 @@ func TestALookCanBeRepliedToAndNeverAnswersAPrompt(t *testing.T) {
 		g.backend.show("All tests pass.")
 		g.do(msg(1, 123, "/read", note))
 		look := g.bot.lastID()
-		if look == note || g.bot.buttons() != notify.DataInput {
+		if look == note || g.bot.buttons() != inputAndRead {
 			t.Fatalf("Read sent no message of its own, or one with buttons %q", g.bot.buttons())
 		}
 		g.do(msg(2, 123, "go on", look))

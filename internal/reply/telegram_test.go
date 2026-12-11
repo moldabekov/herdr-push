@@ -729,8 +729,8 @@ func TestReadOfAnAgentThatDoesNotWaitIsOnlyALook(t *testing.T) {
 	g.backend.show("Compiling <main>...")
 	g.do(msg(1, 123, "/read", note))
 	want := "<b>👀 api / 1 · claude-code</b>\nFix tests\n<pre>Compiling &lt;main&gt;...</pre>"
-	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != notify.DataInput {
-		t.Errorf("Read sent %q with buttons %q, want Input alone", text, g.bot.buttons())
+	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != inputAndRead {
+		t.Errorf("Read sent %q with buttons %q, want Input and Read", text, g.bot.buttons())
 	}
 }
 
@@ -1393,8 +1393,8 @@ func TestATapOnInputAsksForTheTextAndTheReplyIsSentWhole(t *testing.T) {
 	g := newRig(t)
 	g.asks(askLs)
 	told := g.finishes()
-	if got := g.bot.buttons(); got != notify.DataInput {
-		t.Fatalf("the finished turn has the buttons %q, want %q", got, notify.DataInput)
+	if got := g.bot.buttons(); got != inputAndRead {
+		t.Fatalf("the finished turn has the buttons %q, want %q", got, inputAndRead)
 	}
 	g.do(tap(1, 123, notify.DataInput, told))
 	question := g.bot.last()
@@ -1662,5 +1662,57 @@ func TestAnAgentOnAnotherMachineIsNamedWithItsMachine(t *testing.T) {
 	g.do(msg(1, 123, "/agents", 0))
 	if list := g.bot.lastText(); !strings.Contains(list, "ops / 1 (prod) · claude-code") {
 		t.Errorf("the list of agents reads %q", list)
+	}
+}
+
+// inputAndRead is what the buttons do under a message about an agent that
+// does not wait.
+const inputAndRead = notify.DataInput + " " + notify.DataRead
+
+// Read under a finished turn does what /read does as a reply to it: the
+// screen as it is now comes as a message of its own, with the same buttons.
+func TestATapOnReadUnderAFinishedTurnShowsTheScreenAsItIsNow(t *testing.T) {
+	for _, rig := range []func(*testing.T) *rig{newRig, newRichRig} {
+		g := rig(t)
+		g.becomes("working") // an agent seen for the first time is no news
+		told := g.becomes("done")
+		g.backend.show("All tests pass.")
+		g.do(tap(1, 123, notify.DataRead, told))
+		look := g.bot.lastID()
+		if look == told {
+			t.Fatal("the tap sent no message")
+		}
+		// The screen is in the text, or in the picture of the rich layout.
+		text, shown := g.bot.lastText(), g.bot.last()[filesSent] == float64(1)
+		if !strings.Contains(text, "👀 api / 1 · claude-code") || !(shown || strings.Contains(text, "All tests pass.")) {
+			t.Errorf("the tap sent %q, want a look at the screen", text)
+		}
+		if got := g.bot.buttons(); got != inputAndRead {
+			t.Errorf("the look has the buttons %q, want %q", got, inputAndRead)
+		}
+		if answers, _ := g.bot.last()["reply_parameters"].(map[string]any); answers["message_id"] != float64(told) {
+			t.Errorf("the look answers %v, want the message that was tapped, %d", answers["message_id"], told)
+		}
+		if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+			t.Errorf("the tap typed %q and pressed %q, want nothing: it only reads", sends, keys)
+		}
+	}
+}
+
+// An agent may ask something after the message that was tapped. Read then
+// shows the prompt, and that message is the one that answers it.
+func TestATapOnReadUnderAFinishedTurnShowsAPromptThatCameSince(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	prompt := g.asks(askLs)
+	g.do(tap(1, 123, notify.DataRead, told))
+	fresh := g.bot.lastID()
+	if fresh == prompt || fresh == told || g.bot.buttons() != "key:1 key:2 key:esc read" {
+		t.Fatalf("the tap sent message %d with the buttons %q, want a new one with the choices", fresh, g.bot.buttons())
+	}
+	g.do(tap(2, 123, "key:1", fresh))
+	if _, keys := g.backend.typed(); keys != "t7: 1" {
+		t.Errorf("keys = %q, want the choice pressed once", keys)
 	}
 }

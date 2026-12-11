@@ -257,8 +257,8 @@ func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	if len(kb) != 3 || kb[0][0].Data != "key:1" || kb[1][0].Text != "2 · No" || kb[2][0].Data != "key:esc" || kb[2][1].Data != "read" {
 		t.Errorf("keyboard = %+v", kb)
 	}
-	if kb := keyboard(t, got, 1); len(kb) != 1 || len(kb[0]) != 1 || kb[0][0].Data != DataInput {
-		t.Errorf("a done message has the buttons %+v, want Input alone", kb)
+	if kb := keyboard(t, got, 1); len(kb) != 1 || len(kb[0]) != 2 || kb[0][0].Data != DataInput || kb[0][1].Data != DataRead {
+		t.Errorf("a done message has the buttons %+v, want Input and Read", kb)
 	}
 	// Without replies there is nothing to press.
 	tg.ReplyHint = false
