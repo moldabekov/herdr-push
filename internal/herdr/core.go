@@ -300,6 +300,25 @@ func (c *Core) Read(ctx context.Context, address string, lines int) (string, err
 	return Tail(withoutNote(string(out)), lines), nil
 }
 
+// Look asks hc how one terminal is right now.
+func (c *Core) Look(ctx context.Context, address string) (Terminal, error) {
+	out, err := exec.CommandContext(ctx, c.bin(), "get", "--json", "--", address).Output()
+	if err != nil {
+		return Terminal{}, cmdErr("hc get", err)
+	}
+	var t coreTerminal
+	if err := json.Unmarshal(out, &t); err != nil {
+		return Terminal{}, fmt.Errorf("hc get: what it says of %s cannot be read: %w", address, err)
+	}
+	switch {
+	case t.Address != address:
+		return Terminal{}, fmt.Errorf("hc get: asked for %s, got %q", address, t.Address)
+	case t.State != stateLive:
+		return Terminal{}, fmt.Errorf("hc get: %s does not run: its state is %q", address, t.State)
+	}
+	return t.terminal(c.Name()), nil
+}
+
 // hcNote starts a line that hc writes itself under a screen it read, such as
 // "[hc] only its screen: it is blocked; history is not scrolled in this state".
 const hcNote = "[hc] "

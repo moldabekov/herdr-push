@@ -302,3 +302,76 @@ func TestAnAgentIsNamedByItsAppAndKeyedByItsSource(t *testing.T) {
 		t.Error("a backend's name is its source")
 	}
 }
+
+// looksAt returns a Core whose hc answers `hc get` with out, and where the
+// arguments it was given are written.
+func looksAt(t *testing.T, out string) (*Core, string) {
+	t.Helper()
+	bin := script(t, `printf '%s\n' "$@" > "$0.args"; cat "$0.out"`)
+	if err := os.WriteFile(bin+".out", []byte(out), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &Core{HC: bin}, bin + ".args"
+}
+
+const shellAtItsPrompt = `{"address":"t7","created_ms":1765000000007,"pid":11,"parent":null,"state":"live",` +
+	`"labels":{"where":"api / 1","herdr.tab":"b1"},"foreground":{"name":"zsh","pid":11,"cwd":"/w/api"},"status":null}`
+
+// A look says how one terminal is right now. What the stream told of it may
+// be a moment old, and a moment is enough for a program to start there.
+func TestCoreLooksAtOneTerminal(t *testing.T) {
+	c, args := looksAt(t, shellAtItsPrompt)
+	got, err := c.Look(context.Background(), "t7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Terminal{Source: "core", Address: "t7", Created: 1765000000007, Where: "api / 1", Window: true, Program: "zsh", Folder: "/w/api", OwnFront: true}
+	if got != want {
+		t.Errorf("Look = %+v\n  want %+v", got, want)
+	}
+	if asked, _ := os.ReadFile(args); string(asked) != "get\n--json\n--\nt7\n" {
+		t.Errorf("hc was asked %q", asked)
+	}
+}
+
+func TestALookTellsOfTheAgentAndOfWhatRunsInFront(t *testing.T) {
+	c, _ := looksAt(t, `{"address":"vps/t3","created_ms":5,"pid":11,"state":"live","labels":{"where":"ops / 1","herdr.tab":"b2"},`+
+		`"foreground":{"name":"claude","pid":44,"cwd":"/srv"},"status":{"state":"working","app":"claude-code"}}`)
+	got, err := c.Look(context.Background(), "vps/t3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.App != "claude-code" || got.State != "working" || got.OwnFront || got.Program != "claude" || got.ID() != "core/vps/t3@5" {
+		t.Errorf("Look = %+v, want the agent, its state and the program in front", got)
+	}
+}
+
+// Whatever leaves it unsure how the terminal is, is an error: who asks
+// wants to type into it next.
+func TestALookThatIsNotSureFails(t *testing.T) {
+	cases := map[string]string{
+		"does not run":   strings.Replace(shellAtItsPrompt, `"state":"live"`, `"state":"finished"`, 1),
+		"got \"t8\"":     strings.Replace(shellAtItsPrompt, `"address":"t7"`, `"address":"t8"`, 1),
+		"cannot be read": `Terminal t7`,
+	}
+	for want, out := range cases {
+		c, _ := looksAt(t, out)
+		if got, err := c.Look(context.Background(), "t7"); err == nil || !strings.Contains(err.Error(), want) || got != (Terminal{}) {
+			t.Errorf("%s: Look = %+v, %v; want an error that says %q", out, got, err, want)
+		}
+	}
+	c := &Core{HC: script(t, `echo 'no terminal "t7"' >&2; exit 1`)}
+	if _, err := c.Look(context.Background(), "t7"); err == nil || err.Error() != `hc get: no terminal "t7"` {
+		t.Errorf("a refusal of hc: %v", err)
+	}
+}
+
+// Only the herdr app can look at a terminal this way.
+func TestOnlyTheCoreLooks(t *testing.T) {
+	if _, ok := Backend(&Core{}).(Looker); !ok {
+		t.Error("the core cannot look at a terminal")
+	}
+	if _, ok := Backend(&TUI{}).(Looker); ok {
+		t.Error("the TUI says it can look at a terminal")
+	}
+}

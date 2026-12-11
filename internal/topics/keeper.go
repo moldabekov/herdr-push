@@ -21,6 +21,21 @@ type Bot interface {
 	DeleteTopic(ctx context.Context, thread int64) error
 }
 
+// Starter is what a keeper needs of Telegram to keep the start message.
+// *notify.Telegram is one.
+type Starter interface {
+	// Starts reports whether a start button may act on the terminal at an
+	// address.
+	Starts(address string) bool
+	// PostStart posts the message with the start buttons into a topic, and
+	// returns its id. A topic that is gone is notify.ErrNoTopic.
+	PostStart(ctx context.Context, thread int64) (int64, error)
+	DeleteMessage(ctx context.Context, messageID int64) error
+}
+
+// cardApart is the least time between two calls about a start message.
+const cardApart = time.Second
+
 const (
 	// renameEvery is the least time between two renames of one topic. A
 	// terminal can change faster than anyone reads its name.
@@ -66,6 +81,12 @@ type Keeper struct {
 	// (*notify.Telegram).EnableTopics is one. No call about a topic is made
 	// before it has worked once. What it changed is remembered in the store.
 	Setup func(ctx context.Context) (before map[string]bool, err error)
+	// Starter, when set, keeps the start message: in the topic of a
+	// terminal without an agent, the message with the buttons that start
+	// one. Offers is the commands those buttons offer, one a line; empty
+	// for none.
+	Starter Starter
+	Offers  string
 
 	mu      sync.Mutex
 	terms   map[string]herdr.Terminal // by ID: the terminals that are followed
@@ -82,6 +103,11 @@ type Keeper struct {
 	failed  int                       // calls that failed in a row
 	unsaved bool                      // the store does not hold what have and before do
 	ready   bool                      // the setup has worked
+	// The start message: when a call about one was last made, before when
+	// none is made after a failure, and how many failed in a row.
+	carded    time.Time
+	cardHold  time.Time
+	cardFails int
 	// before is what the settings of the bot were before a setup changed
 	// them, in this run or an earlier one.
 	before map[string]bool
@@ -328,11 +354,13 @@ func (k *Keeper) Run(ctx context.Context) {
 
 // job is one call to Telegram.
 type job struct {
-	kind   string          // jobSetup, jobDelete, jobCreate or jobRename
+	kind   string          // jobSetup, jobDelete, jobCreate, jobRename, jobCard or jobUncard
 	id     string          // the terminal
 	thread int64           // its topic; what a creation returned
 	name   string          // the name to give
 	before map[string]bool // what a setup changed, each with what it was
+	card   int64           // the start message: the one to delete, or what posting one returned
+	offers string          // the commands a start message offers
 }
 
 const (
@@ -340,6 +368,8 @@ const (
 	jobDelete = "delete"
 	jobCreate = "create"
 	jobRename = "rename"
+	jobCard   = "start message"
+	jobUncard = "removal of the start message"
 )
 
 // what says what a job is, for the log.
@@ -411,14 +441,21 @@ func (k *Keeper) do(ctx context.Context, j *job) error {
 		thread, err := k.Bot.CreateTopic(ctx, j.name)
 		j.thread = thread
 		return err
+	case jobCard:
+		card, err := k.Starter.PostStart(ctx, j.thread)
+		j.card = card
+		return err
+	case jobUncard:
+		return k.Starter.DeleteMessage(ctx, j.card)
 	default:
 		return k.Bot.RenameTopic(ctx, j.thread, j.name)
 	}
 }
 
 // next returns the job that is due now: the setup before everything, then a
-// deletion before a creation before a rename. Without one it returns in how
-// long one will be due, 0 when none is in sight. k.mu is held.
+// deletion before a creation before a rename, and a start message after all
+// of them. Without one it returns in how long one will be due, 0 when none
+// is in sight. k.mu is held.
 func (k *Keeper) next(now time.Time) (*job, time.Duration) {
 	if k.Setup != nil && !k.ready {
 		return &job{kind: jobSetup}, 0
@@ -435,7 +472,127 @@ func (k *Keeper) next(now time.Time) (*job, time.Duration) {
 	if rename != nil {
 		return rename, 0
 	}
-	return nil, sooner(sooner(removeIn, createIn), renameIn)
+	card, cardIn := k.card(now)
+	if card != nil {
+		return card, 0
+	}
+	return nil, sooner(sooner(sooner(removeIn, createIn), renameIn), cardIn)
+}
+
+// offered reports whether the topic of a terminal is to have the start
+// message: something is offered, no agent runs in the terminal, and a start
+// may act on it. k.mu is held.
+func (k *Keeper) offered(t herdr.Terminal) bool {
+	return k.Offers != "" && t.App == "" && t.State == "" && k.Starter.Starts(t.Address)
+}
+
+// card returns the next call about a start message. The topic of a terminal
+// without an agent would be empty, with nothing in it to tap: it gets the
+// message with the start buttons, once the terminal has read the same way
+// for settleFor. The message goes when an agent runs there, and when it
+// offers other commands than there are now. Nothing is done about the
+// message of a terminal that has ended, whose topic goes with all that is
+// in it, or of one that this run has not seen. Without a call that is due
+// it returns in how long one will be. k.mu is held.
+func (k *Keeper) card(now time.Time) (*job, time.Duration) {
+	if k.Starter == nil {
+		return nil, 0
+	}
+	var post, remove []string
+	var soonest time.Duration
+	for id, topic := range k.have {
+		t, followed := k.terms[id]
+		if !followed || k.ended[id] {
+			continue
+		}
+		switch wants := k.offered(t); {
+		case topic.Card != 0 && (!wants || topic.Offers != k.Offers):
+			remove = append(remove, id)
+		case topic.Card != 0 || !wants:
+		case settleFor > now.Sub(k.since[id]):
+			soonest = sooner(soonest, settleFor-now.Sub(k.since[id]))
+		default:
+			post = append(post, id)
+		}
+	}
+	if len(post)+len(remove) == 0 {
+		return nil, soonest
+	}
+	if left := max(cardApart-now.Sub(k.carded), k.cardHold.Sub(now)); left > 0 {
+		return nil, sooner(soonest, left)
+	}
+	if len(remove) > 0 {
+		id := slices.Min(remove)
+		return &job{kind: jobUncard, id: id, thread: k.have[id].Thread, card: k.have[id].Card}, 0
+	}
+	id := slices.Min(post)
+	return &job{kind: jobCard, id: id, thread: k.have[id].Thread, offers: k.Offers}, 0
+}
+
+// cardDone records what became of a call about a start message. The message
+// is a convenience: whatever goes wrong with it holds back only the calls
+// about start messages, never those about the topics. k.mu is held.
+func (k *Keeper) cardDone(j *job, err error, now time.Time) {
+	k.carded = now
+	// A topic that was lost while the call ran took the message with it.
+	// One call is made at a time, so it cannot have been made again yet.
+	_, has := k.have[j.id]
+	var refusal *notify.Rejected
+	switch {
+	case err == nil:
+		k.cardFails = 0
+		k.setCard(j, has)
+	case j.kind == jobCard && errors.Is(err, notify.ErrNoTopic):
+		if has {
+			k.gone(j.id)
+		}
+	case j.kind == jobUncard && errors.As(err, &refusal):
+		// Telegram deletes a message for a bot only for a while after it was
+		// sent. Its buttons check the terminal before they act, so one that
+		// stays does no harm.
+		k.logf("topics: Telegram refused the %s for %s, so it stays where it is: %v", j.kind, keyOf(j.id), err)
+		k.setCard(j, has)
+	default:
+		pause := k.cardPause(err)
+		k.cardHold = now.Add(pause)
+		k.logf("topics: the %s for %s failed, trying again in %s: %v", j.kind, keyOf(j.id), pause, err)
+	}
+}
+
+// setCard records the start message a topic has after a call, when the
+// topic is still there: the one that was posted, or none. k.mu is held.
+func (k *Keeper) setCard(j *job, has bool) {
+	if !has {
+		return
+	}
+	topic := k.have[j.id]
+	topic.Card, topic.Offers = 0, ""
+	if j.kind == jobCard {
+		topic.Card, topic.Offers = j.card, j.offers
+	}
+	k.have[j.id] = topic
+	k.unsaved = true
+}
+
+// cardPause returns how long no call about a start message is made after
+// one that failed: as long as Telegram says when it refused for sending too
+// much, retryMost after another refusal, else longer with every failure in
+// a row. k.mu is held.
+func (k *Keeper) cardPause(err error) time.Duration {
+	var limit *notify.RateLimited
+	var refusal *notify.Rejected
+	switch {
+	case errors.As(err, &limit):
+		return limit.After
+	case errors.As(err, &refusal):
+		return retryMost
+	}
+	pause := retryMost
+	if k.cardFails < 6 { // as in wait
+		pause = min(retryFirst<<k.cardFails, retryMost)
+	}
+	k.cardFails++
+	return pause
 }
 
 // sooner returns the shorter of two waits, where 0 is no wait at all.
@@ -557,6 +714,10 @@ func (k *Keeper) rename(now time.Time) (*job, time.Duration) {
 
 // done records what became of a job. k.mu is held.
 func (k *Keeper) done(j *job, err error, now time.Time) {
+	if j.kind == jobCard || j.kind == jobUncard {
+		k.cardDone(j, err, now)
+		return
+	}
 	gone := errors.Is(err, notify.ErrNoTopic)
 	var refusal *notify.Rejected
 	switch {

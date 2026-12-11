@@ -251,7 +251,7 @@ func (t *Telegram) richFooter(m Message, answers bool) string {
 	switch {
 	case m.Event == "test":
 	case m.Event == EventTerminal:
-		hint = hintTerminal
+		hint = terminalHint(m, answers)
 	case answers && m.Event == "blocked":
 		hint = hintPrompt
 	case answers:

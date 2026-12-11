@@ -98,6 +98,14 @@ type Backend interface {
 	Keys(ctx context.Context, address string, keys []string) error
 }
 
+// Looker is a backend that can say how one terminal is right now. What a
+// stream told of a terminal may be a moment old.
+type Looker interface {
+	// Look returns the terminal at an address as it is now. Whatever leaves
+	// that unsure is an error, also a terminal that does not run.
+	Look(ctx context.Context, address string) (Terminal, error)
+}
+
 // Tail keeps the last n non-blank lines of text, without trailing spaces.
 func Tail(text string, n int) string {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")

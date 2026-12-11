@@ -50,6 +50,9 @@ type Message struct {
 	// read alike by an oversight. It never leaves in a webhook, which has
 	// the address in a field of its own.
 	Alone bool `json:"-"`
+	// Start lists the commands that may be started in the terminal the
+	// message shows, see EventTerminal. It never leaves in a webhook.
+	Start []string `json:"-"`
 	// Rev names the status of the agent that the message tells, see
 	// watch.Watcher.Agent: a later status of one agent has a higher one.
 	// Zero when whoever built the message knows none. It never leaves in a
@@ -302,6 +305,9 @@ type Telegram struct {
 	// ReplyMachines lists the machines whose agents may be answered. Empty
 	// means none.
 	ReplyMachines Machines
+	// Start lists the commands a person may start in a shell from its
+	// topic, each as it is typed there. Empty: none.
+	Start []string
 	// Clock is the real time unless set (for tests).
 	Clock Clock
 	// Plain sends every message in the plain layout, never the rich one.
@@ -397,7 +403,7 @@ func (t *Telegram) Text(m Message, reply bool) string {
 	}
 	switch {
 	case m.Event == EventTerminal:
-		b.WriteString("\n<i>" + hintTerminal + "</i>")
+		b.WriteString("\n<i>" + terminalHint(m, reply) + "</i>")
 	case !reply || m.Event == "test":
 	case m.Event == "blocked":
 		b.WriteString("\n<i>" + hintPrompt + "</i>")
@@ -413,6 +419,7 @@ const (
 	hintOther  = "Tap Input or reply to send it a message · /keys esc · /read"
 	// Under the screen of a terminal in which no agent runs.
 	hintTerminal = "No agent runs here, so nothing is typed into it · /read"
+	hintStart    = "No agent runs here. ▶ starts one · /read"
 )
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
@@ -455,6 +462,7 @@ type plain struct {
 	thread  int64 // the topic it goes into; mainThread for none
 	rows    [][]Button
 	silent  bool // posted without a sound
+	stays   bool // posted into its topic or not at all, see PostStart
 	// asks opens the reply field of the person, with placeholder in it.
 	// Such a message has no buttons: Telegram takes one or the other.
 	asks        bool
@@ -487,7 +495,13 @@ func (t *Telegram) sendPlain(ctx context.Context, p plain) (int64, error) {
 		params["disable_notification"] = true
 	}
 	var res posted
-	thread, err := t.deliver(ctx, methodSendMessage, params, nil, &res, p.thread)
+	thread, err := p.thread, error(nil)
+	if p.stays {
+		params[paramThread] = p.thread
+		err = topicErr(t.send(ctx, methodSendMessage, params, nil, &res))
+	} else {
+		thread, err = t.deliver(ctx, methodSendMessage, params, nil, &res, p.thread)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -524,30 +538,115 @@ const (
 	DataRead  = "read"
 )
 
+// DataStart begins what a tap on a start button sends back: the command to
+// start follows it, as it stands in the config.
+const DataStart = "start:"
+
+// dataMax is how many bytes Telegram takes for what a button sends back.
+const dataMax = 64
+
+// MaxStart is how many bytes a command to start may have, to fit a button.
+const MaxStart = dataMax - len(DataStart)
+
 // readButton reads the screen of the agent again, as /read does.
 func readButton() Button { return Button{Text: "📄 Read", Data: DataRead} }
+
+// inputButton is the button that asks the person for text to send an agent.
+func inputButton() Button { return Button{Text: "✏️ Input", Data: DataInput} }
 
 // takesText is the buttons of a message about an agent that takes text, in
 // one row: Input, which asks the person for the text to send it, and Read
 // when the message shows a screen. Without a screen in the message, screens
 // are not read here and Read could only say so.
 func takesText(m Message) [][]Button {
-	row := []Button{{Text: "✏️ Input", Data: DataInput}}
+	row := []Button{inputButton()}
 	if m.Screen != "" {
 		row = append(row, readButton())
 	}
 	return [][]Button{row}
 }
 
-// terminalRows is the buttons under the screen of a terminal in which no
-// agent runs: Read, which shows the screen again. Nothing is typed into
-// such a terminal, so there is no Input. Looking is not acting, so Read is
-// there also where replies are off.
-func terminalRows(m Message) [][]Button {
-	if m.Screen == "" {
-		return nil
+// StartRows is the buttons that start a command in a shell, one in a row.
+// What a tap sends back is the command itself, so that a button from before
+// the config changed cannot start another command than it names.
+func StartRows(commands []string) [][]Button {
+	var rows [][]Button
+	for _, command := range commands {
+		rows = append(rows, []Button{{Text: "▶ " + command, Data: DataStart + command}})
 	}
-	return [][]Button{{readButton()}}
+	return rows
+}
+
+// startMessage is what the message with the start buttons says, and
+// startedMessage what the one says that tells of a start.
+const (
+	startMessage   = "No agent runs in this terminal. ▶ starts one in its shell, when the shell is at its prompt."
+	startedMessage = "▶ <code>%s</code> was typed into the shell of <b>%s</b>.\nOnce the agent is up, ✏️ Input gives it its first task. 📄 Read shows the terminal."
+)
+
+// PostStart posts the message with the start buttons into a topic, without
+// a sound, and returns its id. It is for the topic of a terminal in which
+// no agent runs: there it is the way to start one. Like every message of
+// the bot it counts as the last one of its topic.
+//
+// Its buttons find their terminal by the topic, so it is posted there or
+// not at all: a topic that is gone is ErrNoTopic.
+func (t *Telegram) PostStart(ctx context.Context, thread int64) (int64, error) {
+	switch {
+	case len(t.Start) == 0:
+		return 0, errors.New("telegram: no commands to start (start in the config)")
+	case thread == mainThread:
+		return 0, errors.New("telegram: the message with the start buttons belongs in a topic")
+	}
+	rows := append(StartRows(t.Start), []Button{readButton()})
+	return t.sendPlain(ctx, plain{text: startMessage, thread: thread, rows: rows, silent: true, stays: true})
+}
+
+// Started posts, into a topic, that a command was typed into the shell of
+// its terminal, and returns the id of that message.
+//
+// Its buttons are those of a message about an agent that takes text. The
+// agent that comes up has told nothing yet, so there is no message to
+// answer it by: Input under this one is where its first task goes.
+func (t *Telegram) Started(ctx context.Context, thread int64, command, where string) (int64, error) {
+	text := fmt.Sprintf(startedMessage, html.EscapeString(command), html.EscapeString(where))
+	return t.sendPlain(ctx, plain{text: text, thread: thread, rows: [][]Button{{inputButton(), readButton()}}})
+}
+
+// Starts reports whether a start button may act on the terminal at address:
+// there is something to start, and replies act there.
+func (t *Telegram) Starts(address string) bool {
+	return len(t.Start) > 0 && t.Answers(address)
+}
+
+// DeleteMessage deletes a message of the chat.
+func (t *Telegram) DeleteMessage(ctx context.Context, messageID int64) error {
+	return t.Call(ctx, "deleteMessage", map[string]any{"chat_id": t.ChatID, "message_id": messageID}, nil)
+}
+
+// terminalRows is the buttons under the screen of a terminal in which no
+// agent runs: one for each command that may be started there, and Read,
+// which shows the screen again. Nothing else is typed into such a terminal,
+// so there is no Input. Starting is acting, and has its buttons only where
+// replies act. Looking is not, so Read is there also where they are off.
+func terminalRows(m Message, answers bool) [][]Button {
+	var rows [][]Button
+	if answers {
+		rows = StartRows(m.Start)
+	}
+	if m.Screen != "" {
+		rows = append(rows, []Button{readButton()})
+	}
+	return rows
+}
+
+// terminalHint is the line under the screen of a terminal in which no agent
+// runs.
+func terminalHint(m Message, answers bool) string {
+	if answers && len(m.Start) > 0 {
+		return hintStart
+	}
+	return hintTerminal
 }
 
 // rowsOf returns the buttons of a notification, when a reply may act on its
@@ -558,7 +657,7 @@ func terminalRows(m Message) [][]Button {
 func rowsOf(m Message, answers bool) [][]Button {
 	switch {
 	case m.Event == EventTerminal:
-		return terminalRows(m)
+		return terminalRows(m, answers)
 	case !answers || m.Event == "test":
 		return nil
 	case m.Event == "blocked":

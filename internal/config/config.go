@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -58,6 +60,10 @@ type Notify struct {
 	// with a picture of the screen) unless it says "plain". "topics" is the
 	// rich layout, and a topic for every terminal of the herdr window.
 	Layout string `toml:"layout"`
+	// Start lists the commands that start an agent in a shell, from the
+	// topic of that shell: each is typed there as it stands. It needs
+	// layout = "topics". Left out: nothing is typed into a shell.
+	Start []string `toml:"start"`
 
 	// discord, slack, webhook
 	URL     string            `toml:"url"`
@@ -231,7 +237,10 @@ func (n *Notify) complete() error {
 	if err := n.checkReply(); err != nil {
 		return err
 	}
-	return n.checkLayout()
+	if err := n.checkLayout(); err != nil {
+		return err
+	}
+	return n.checkStart()
 }
 
 // checkReply checks the settings that decide who may answer agents.
@@ -294,6 +303,37 @@ func (n *Notify) checkLayout() error {
 	return nil
 }
 
+// maxStart is how many commands a service may list to start: each is a
+// button under one message.
+const maxStart = 8
+
+// checkStart checks the commands that may be started in a shell. One is
+// typed into a shell as it stands and comes back from Telegram in a button,
+// so it is one line, and short enough for a button.
+func (n *Notify) checkStart() error {
+	switch {
+	case len(n.Start) == 0:
+		return nil
+	case !n.Topics():
+		return errors.New(`start needs layout = "topics": a command is started from the topic of its shell`)
+	case len(n.Start) > maxStart:
+		return fmt.Errorf("start: %d commands, at most %d fit under a message", len(n.Start), maxStart)
+	}
+	for i, command := range n.Start {
+		switch {
+		case strings.TrimSpace(command) == "":
+			return errors.New("start: an entry is empty")
+		case strings.ContainsFunc(command, unicode.IsControl):
+			return fmt.Errorf("start: %q must be one line without control characters", command)
+		case len(command) > notify.MaxStart:
+			return fmt.Errorf("start: %q is too long: a command has at most %d bytes, to fit a button", command, notify.MaxStart)
+		case slices.Contains(n.Start[:i], command):
+			return fmt.Errorf("start: %q is listed twice", command)
+		}
+	}
+	return nil
+}
+
 // Topics reports whether the service keeps a topic for every terminal of
 // the herdr window.
 func (n Notify) Topics() bool { return n.Type == "telegram" && n.Layout == layoutTopics }
@@ -321,7 +361,10 @@ func (n *Notify) checkMachines() error {
 func (n Notify) Notifier() notify.Notifier {
 	switch n.Type {
 	case "telegram":
-		return &notify.Telegram{Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines, Plain: n.Layout == layoutPlain}
+		return &notify.Telegram{
+			Token: n.Token, ChatID: n.ChatID, ReplyHint: n.Reply, ReplyMachines: n.ReplyMachines,
+			Plain: n.Layout == layoutPlain, Start: n.Start,
+		}
 	case "discord":
 		return &notify.Discord{URL: n.URL}
 	case "slack":
@@ -384,6 +427,8 @@ screen_lines = 8
 # layout = "rich"                   # "plain": text and screen_lines lines of the screen, no picture
 #                                   # "topics": rich, and a topic for every terminal of the herdr
 #                                   # window; needs reply = true, see "Topics" in the README
+# start = ["claude"]                # with topics: buttons that start an agent in a shell, each
+#                                   # command typed there as it stands; left out: none
 
 # [[notify]]
 # type = "discord"

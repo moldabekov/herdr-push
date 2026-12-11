@@ -315,3 +315,35 @@ func TestTheReplySideLearnsOfNoTopicsThatAreOff(t *testing.T) {
 		t.Error("the reply side was told of topics that are off")
 	}
 }
+
+// The whole way: with commands to start, the topic of a tab without an
+// agent gets the message with the start buttons. The tab on a machine
+// replies are off for gets none.
+func TestTheTopicOfATabWithoutAnAgentGetsTheStartButtons(t *testing.T) {
+	g := newTopicsRig(t)
+	g.bot.Start = []string{"claude", "codex"}
+	g.bot.ReplyHint, g.bot.ReplyMachines = true, notify.Machines{notify.LocalMachine}
+	core := &herdr.Core{HC: fakeHC(t, threeTerminals, "sleep 30")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	replies := &reply.Telegram{Bot: g.bot}
+	startTopics(ctx, g.n, g.bot, replies, []herdr.Backend{core})
+	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
+	keeper, ok := replies.Topics.(*topics.Keeper)
+	if !ok || keeper.Starter == nil || keeper.Offers != "claude\ncodex" {
+		t.Fatalf("the keeper was not told what may be started: %+v", replies.Topics)
+	}
+	here, there := fmt.Sprintf("sendMessage %d", firstThread), fmt.Sprintf("sendMessage %d", firstThread+1)
+	for deadline := time.Now().Add(20 * time.Second); !slices.Contains(g.api.asked(), here); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the topic of the tab never got its start buttons; asked %q\nlog:\n%s", g.api.asked(), g.log)
+		}
+	}
+	time.Sleep(1500 * time.Millisecond) // a message for the other tab would have been due by now
+	if asked := g.api.asked(); slices.Contains(asked, there) {
+		t.Errorf("the tab on a machine replies are off for got start buttons: asked %q", asked)
+	}
+	if !strings.Contains(g.log.String(), "buttons that start claude, codex") {
+		t.Errorf("the log does not say what may be started:\n%s", g.log)
+	}
+}
