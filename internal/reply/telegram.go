@@ -56,9 +56,12 @@ type Telegram struct {
 	Topics Topics
 
 	mu      sync.Mutex
-	targets map[int64]string // message id -> agent key
-	kept    map[int64]rich   // message id -> what its heading is changed with
-	asked   map[int64]bool   // the messages that are a question of Input
+	targets map[int64]string     // message id -> agent key
+	kept    map[int64]rich       // message id -> what its heading is changed with
+	asked   map[int64]bool       // the messages that are a question of Input
+	started map[int64]bool       // the messages that say a command was started
+	starts  map[string]time.Time // terminal key -> when a command was last started there
+	clock   func() time.Time     // the time now; time.Now when nil
 	order   []int64
 	live    map[string]view // agent key -> the message that may answer it
 	bg      sync.WaitGroup  // changes of messages that nobody waits for
@@ -137,6 +140,7 @@ func (t *Telegram) remember(messageID int64, key string, r rich) {
 		delete(t.targets, t.order[0])
 		delete(t.kept, t.order[0])
 		delete(t.asked, t.order[0])
+		delete(t.started, t.order[0])
 		t.order = t.order[1:]
 	}
 }
@@ -857,7 +861,7 @@ func (t *Telegram) showTerminal(ctx context.Context, replyTo int64, term herdr.T
 	}
 	m := notify.Message{
 		Event: notify.EventTerminal, Source: a.Source, Address: a.Address, App: a.App, Where: a.Where,
-		Screen: screen, Alone: notify.Alone(a, t.Watcher.Agents()),
+		Screen: screen, Alone: notify.Alone(a, t.Watcher.Agents()), Start: t.startsIn(term),
 	}
 	if t.Bot.Full() {
 		m.Full = full
@@ -964,6 +968,8 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		return
 	}
 	switch {
+	case !s.runs() && c.Data == notify.DataInput && t.toldOfAStart(note):
+		t.answerTap(ctx, c, notUpYet)
 	case !s.runs() && c.Data != notify.DataRead:
 		t.answerTap(ctx, c, noAgentTap)
 		t.unbutton(ctx, note, true)
@@ -981,6 +987,211 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	}
 }
 
+// startApart is how long a terminal takes no second start after one. A
+// shell needs a moment to put the program it starts in front: measured on
+// this machine, between a third of a second and one. Until then a look
+// still finds the shell at its prompt.
+const startApart = 10 * time.Second
+
+// shells are the programs a command is typed into: the name the shell of a
+// terminal goes by when it runs in front.
+var shells = []string{"zsh", "bash", "fish", "sh", "dash", "ksh", "nu"}
+
+// What a tap on a start button is told when nothing was started, and what
+// Input under a start is told before the agent is up.
+const (
+	notListed     = "That command is not on the list of commands to start any more (start in the config)."
+	whichTerminal = "I don't know which terminal this is about. /read in its topic shows it with new buttons."
+	agentAlready  = "An agent runs there already."
+	uncheckable   = "That terminal cannot be checked from here, so nothing was typed."
+	lookFailed    = "Couldn't check that terminal, so nothing was typed."
+	otherTerminal = "That is another terminal by now, so nothing was typed."
+	frontUnknown  = "It is not known whether its shell is at its prompt, so nothing was typed."
+	inFront       = "%s runs there, so nothing was typed. Start it when the shell is at its prompt."
+	noShell       = "%s is not a shell I know, so nothing was typed."
+	justStarted   = "A command was just started there. Give it a moment."
+	notCleared    = "Couldn't clear the line of its shell, so nothing was typed."
+	notTyped      = "Couldn't type it. /read shows the terminal."
+	notUpYet      = "The agent is not up yet. Try again in a moment. 📄 Read shows the terminal."
+)
+
+// tapStart starts a command in the shell of a topic, for a tap on a start
+// button. The command is typed into a shell, where it runs as that person,
+// so every doubt refuses:
+//
+//   - what the button sends back is the command itself, and it is typed
+//     only when it stands in the config as it came, see mayStart;
+//   - the terminal is the one of the topic the tap came from, on a machine
+//     replies are on for, and no agent is known in it;
+//   - it is looked at now, and must be that terminal still, with a shell
+//     at its prompt and no status, see atPrompt;
+//   - it takes one start in startApart.
+//
+// Then the line of the shell is cleared with ctrl+c, so that the command is
+// not added to what stood there, and the command is typed with Enter. It is
+// never forced.
+func (t *Telegram) tapStart(ctx context.Context, c *callback, command string) {
+	term, refusal := t.mayStart(c.Message.Thread, command)
+	if refusal == "" {
+		refusal = t.atPrompt(ctx, term)
+	}
+	if refusal == "" && !t.claimStart(term.Key()) {
+		refusal = justStarted
+	}
+	if refusal == "" {
+		refusal = t.typeCommand(ctx, term, command)
+	}
+	if refusal != "" {
+		t.logf("telegram: %q was not started in the terminal of thread %d: %s", command, c.Message.Thread, refusal)
+		t.answerTap(ctx, c, refusal)
+		return
+	}
+	t.logf("telegram: started %q in %s", command, term.Key())
+	t.answerTap(ctx, c, "")
+	t.tellStarted(ctx, c.Message.Thread, term, command)
+}
+
+// mayStart returns the terminal of a topic when a command may be started
+// there as far as is known without a look at it, else why it may not.
+func (t *Telegram) mayStart(thread int64, command string) (herdr.Terminal, string) {
+	if !slices.Contains(t.Bot.Start, command) {
+		return herdr.Terminal{}, notListed
+	}
+	term, ok := t.terminalOf(thread)
+	switch {
+	case !ok:
+		return herdr.Terminal{}, whichTerminal
+	case !t.Bot.Starts(term.Address):
+		return term, notify.RepliesOff(term.Address)
+	case t.agentIn(term):
+		return term, agentAlready
+	}
+	return term, ""
+}
+
+// atPrompt looks at a terminal as it is now. It returns "" when that is
+// the terminal the topic is of, a shell sits at its prompt there and
+// nothing reports a status, else why no command is typed into it. What the
+// stream told of the terminal may be a moment old, and a moment is enough
+// for a program to start there.
+func (t *Telegram) atPrompt(ctx context.Context, term herdr.Terminal) string {
+	looker, ok := t.Backends[term.Source].(herdr.Looker)
+	if !ok {
+		return uncheckable
+	}
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	now, err := looker.Look(ctx, term.Address)
+	switch {
+	case err != nil:
+		t.logf("telegram replies: %v", err)
+		return lookFailed
+	case now.ID() != term.ID():
+		return otherTerminal
+	case now.App != "" || now.State != "":
+		return agentAlready
+	case now.Program == "":
+		return frontUnknown
+	case !now.OwnFront:
+		return fmt.Sprintf(inFront, now.Program)
+	case !slices.Contains(shells, now.Program):
+		return fmt.Sprintf(noShell, now.Program)
+	}
+	return ""
+}
+
+// claimStart reports whether a terminal takes a start now, and takes the
+// turn when it does: for startApart it takes no other.
+func (t *Telegram) claimStart(key string) bool {
+	now := time.Now()
+	if t.clock != nil {
+		now = t.clock()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if at, ok := t.starts[key]; ok && now.Sub(at) < startApart {
+		return false
+	}
+	if t.starts == nil {
+		t.starts = map[string]time.Time{}
+	}
+	for other, at := range t.starts {
+		if now.Sub(at) >= startApart {
+			delete(t.starts, other)
+		}
+	}
+	t.starts[key] = now
+	return true
+}
+
+// typeCommand clears the line of a shell and types a command into it, with
+// Enter. It returns "" when the command was typed, else what went wrong.
+// When the line cannot be cleared nothing is typed: the command would be
+// added to whatever stands there.
+func (t *Telegram) typeCommand(ctx context.Context, term herdr.Terminal, command string) string {
+	b, ok := t.Backends[term.Source]
+	if !ok {
+		return uncheckable
+	}
+	kctx, cancel := context.WithTimeout(ctx, actTimeout)
+	err := b.Keys(kctx, term.Address, []string{"ctrl+c"})
+	cancel()
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		return notCleared
+	}
+	sctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	if err := b.Send(sctx, term.Address, command, false); err != nil {
+		t.logf("telegram replies: %v", err)
+		return notTyped
+	}
+	return ""
+}
+
+// tellStarted posts into the topic that a command was typed into its
+// terminal. That message is remembered for the terminal: the agent that
+// comes up there is answered by it, see toldOfAStart.
+func (t *Telegram) tellStarted(ctx context.Context, thread int64, term herdr.Terminal, command string) {
+	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	id, err := t.Bot.Started(ctx, thread, command, cmp.Or(term.Where, term.Address))
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		return
+	}
+	t.mu.Lock()
+	if t.started == nil {
+		t.started = map[int64]bool{}
+	}
+	t.started[id] = true
+	t.mu.Unlock()
+	t.remember(id, term.Key(), rich{}) // which forgets the mark with the message
+}
+
+// toldOfAStart reports whether a message is one that told of a start. Its
+// agent may not be up yet. Then Input under it says so and keeps its
+// buttons, where a message of an agent that is gone would lose them.
+func (t *Telegram) toldOfAStart(messageID int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.started[messageID]
+}
+
+// startsIn returns the commands that may be started in a terminal from a
+// message that shows its screen: those of the bot, where a tap on a start
+// button would act, and where it would find the terminal, which it does by
+// the topic.
+func (t *Telegram) startsIn(term herdr.Terminal) []string {
+	if t.Topics == nil || t.Bot.Threads == nil || !t.Bot.Starts(term.Address) {
+		return nil
+	}
+	if _, ok := t.Bot.Threads(term.Source, term.Address); !ok {
+		return nil
+	}
+	return t.Bot.Start
+}
+
 // terminalOf returns the terminal of a topic, when the bot keeps topics and
 // one lives there.
 func (t *Telegram) terminalOf(thread int64) (herdr.Terminal, bool) {
@@ -992,10 +1203,14 @@ func (t *Telegram) terminalOf(thread int64) (herdr.Terminal, bool) {
 
 // tapUnknown answers a tap on a message the bot does not remember, such as
 // one from before it was started. In a topic, Read still shows the terminal
-// of the topic. Nothing else finds its way by the topic: a key is pressed,
-// and text is asked for, only from a message that is known to be about the
-// agent.
+// of the topic, and a start button starts its command there, see tapStart.
+// Nothing else finds its way by the topic: a key is pressed, and text is
+// asked for, only from a message that is known to be about the agent.
 func (t *Telegram) tapUnknown(ctx context.Context, c *callback) {
+	if command, start := strings.CutPrefix(c.Data, notify.DataStart); start {
+		t.tapStart(ctx, c, command)
+		return
+	}
 	term, ok := t.terminalOf(c.Message.Thread)
 	if !ok || c.Data != notify.DataRead {
 		t.answerTap(ctx, c, unknownTap)

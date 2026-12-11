@@ -31,6 +31,32 @@ type fakeBackend struct {
 	sendErr error  // what typing fails with
 	sends   []string
 	keys    []string
+	acts    []string                  // what was pressed and typed, in order
+	at      map[string]herdr.Terminal // what a look at an address finds
+	lookErr error                     // what a look fails with
+	looks   int
+}
+
+// Look says how the terminal at an address is right now.
+func (f *fakeBackend) Look(_ context.Context, address string) (herdr.Terminal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.looks++
+	if f.lookErr != nil {
+		return herdr.Terminal{}, f.lookErr
+	}
+	t, ok := f.at[address]
+	if !ok {
+		return herdr.Terminal{}, errors.New("hc get: no terminal " + address)
+	}
+	return t, nil
+}
+
+// done returns what was pressed and typed so far, in order.
+func (f *fakeBackend) done() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.acts, "|")
 }
 
 func (f *fakeBackend) Name() string                                { return "core" }
@@ -64,12 +90,14 @@ func (f *fakeBackend) Send(_ context.Context, addr, text string, blocked bool) e
 		force = " (force)"
 	}
 	f.sends = append(f.sends, addr+": "+text+force)
+	f.acts = append(f.acts, "send "+addr+": "+text+force)
 	return f.sendErr
 }
 
 func (f *fakeBackend) Keys(_ context.Context, addr string, keys []string) error {
 	f.mu.Lock()
 	f.keys = append(f.keys, addr+": "+strings.Join(keys, " "))
+	f.acts = append(f.acts, "keys "+addr+": "+strings.Join(keys, " "))
 	after, err := f.onKeys, f.keysErr
 	f.onKeys = nil
 	f.mu.Unlock()

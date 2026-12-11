@@ -211,3 +211,26 @@ func TestAMessageIsDeleted(t *testing.T) {
 		t.Errorf("err = %v, want the refusal of Telegram", err)
 	}
 }
+
+// The message that says a command was started goes into the topic of its
+// terminal with Input and Read: the agent that comes up has told nothing
+// yet, and its first task has to go somewhere.
+func TestTheStartedMessageHasInputAndRead(t *testing.T) {
+	bot, api := richly(t)
+	chatting(api)
+	id, err := bot.Started(context.Background(), topicOfT4, "codex --model <best>", "api / 1 & 2")
+	if err != nil || id != 1 {
+		t.Fatalf("Started = %d, %v; want message 1", id, err)
+	}
+	sent := api.last(methodSendMessage)
+	if sent.params[paramThread] != float64(topicOfT4) {
+		t.Errorf("it went into thread %v, want %d", sent.params[paramThread], topicOfT4)
+	}
+	if got := pressable(sent); got != DataInput+" "+DataRead {
+		t.Errorf("its buttons do %q, want Input and Read", got)
+	}
+	text, _ := sent.params["text"].(string)
+	if !strings.Contains(text, "<code>codex --model &lt;best&gt;</code>") || !strings.Contains(text, "api / 1 &amp; 2") {
+		t.Errorf("it reads %q, want the command and the place, escaped", text)
+	}
+}

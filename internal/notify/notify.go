@@ -544,12 +544,15 @@ const MaxStart = dataMax - len(DataStart)
 // readButton reads the screen of the agent again, as /read does.
 func readButton() Button { return Button{Text: "📄 Read", Data: DataRead} }
 
+// inputButton is the button that asks the person for text to send an agent.
+func inputButton() Button { return Button{Text: "✏️ Input", Data: DataInput} }
+
 // takesText is the buttons of a message about an agent that takes text, in
 // one row: Input, which asks the person for the text to send it, and Read
 // when the message shows a screen. Without a screen in the message, screens
 // are not read here and Read could only say so.
 func takesText(m Message) [][]Button {
-	row := []Button{{Text: "✏️ Input", Data: DataInput}}
+	row := []Button{inputButton()}
 	if m.Screen != "" {
 		row = append(row, readButton())
 	}
@@ -567,8 +570,12 @@ func StartRows(commands []string) [][]Button {
 	return rows
 }
 
-// startMessage is what the message with the start buttons says.
-const startMessage = "No agent runs in this terminal. ▶ starts one in its shell, when the shell is at its prompt."
+// startMessage is what the message with the start buttons says, and
+// startedMessage what the one says that tells of a start.
+const (
+	startMessage   = "No agent runs in this terminal. ▶ starts one in its shell, when the shell is at its prompt."
+	startedMessage = "▶ <code>%s</code> was typed into the shell of <b>%s</b>.\nOnce the agent is up, ✏️ Input gives it its first task. 📄 Read shows the terminal."
+)
 
 // PostStart posts the message with the start buttons into a topic, without
 // a sound, and returns its id. It is for the topic of a terminal in which
@@ -580,6 +587,17 @@ func (t *Telegram) PostStart(ctx context.Context, thread int64) (int64, error) {
 	}
 	rows := append(StartRows(t.Start), []Button{readButton()})
 	return t.sendPlain(ctx, plain{text: startMessage, thread: thread, rows: rows, silent: true})
+}
+
+// Started posts, into a topic, that a command was typed into the shell of
+// its terminal, and returns the id of that message.
+//
+// Its buttons are those of a message about an agent that takes text. The
+// agent that comes up has told nothing yet, so there is no message to
+// answer it by: Input under this one is where its first task goes.
+func (t *Telegram) Started(ctx context.Context, thread int64, command, where string) (int64, error) {
+	text := fmt.Sprintf(startedMessage, html.EscapeString(command), html.EscapeString(where))
+	return t.sendPlain(ctx, plain{text: text, thread: thread, rows: [][]Button{{inputButton(), readButton()}}})
 }
 
 // Starts reports whether a start button may act on the terminal at address:
