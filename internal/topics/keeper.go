@@ -534,17 +534,16 @@ func (k *Keeper) card(now time.Time) (*job, time.Duration) {
 // about start messages, never those about the topics. k.mu is held.
 func (k *Keeper) cardDone(j *job, err error, now time.Time) {
 	k.carded = now
-	topic, has := k.have[j.id]
-	// A topic that was lost and made again while the call ran is another
-	// topic: the message of the call is not its message.
-	same := has && topic.Thread == j.thread && (j.kind == jobCard || topic.Card == j.card)
+	// A topic that was lost while the call ran took the message with it.
+	// One call is made at a time, so it cannot have been made again yet.
+	_, has := k.have[j.id]
 	var refusal *notify.Rejected
 	switch {
 	case err == nil:
 		k.cardFails = 0
-		k.setCard(j, same)
+		k.setCard(j, has)
 	case j.kind == jobCard && errors.Is(err, notify.ErrNoTopic):
-		if same {
+		if has {
 			k.gone(j.id)
 		}
 	case j.kind == jobUncard && errors.As(err, &refusal):
@@ -552,7 +551,7 @@ func (k *Keeper) cardDone(j *job, err error, now time.Time) {
 		// sent. Its buttons check the terminal before they act, so one that
 		// stays does no harm.
 		k.logf("topics: Telegram refused the %s for %s, so it stays where it is: %v", j.kind, keyOf(j.id), err)
-		k.setCard(j, same)
+		k.setCard(j, has)
 	default:
 		pause := k.cardPause(err)
 		k.cardHold = now.Add(pause)
@@ -560,10 +559,10 @@ func (k *Keeper) cardDone(j *job, err error, now time.Time) {
 	}
 }
 
-// setCard records the start message a topic has after a call: the one that
-// was posted, or none. k.mu is held.
-func (k *Keeper) setCard(j *job, same bool) {
-	if !same {
+// setCard records the start message a topic has after a call, when the
+// topic is still there: the one that was posted, or none. k.mu is held.
+func (k *Keeper) setCard(j *job, has bool) {
+	if !has {
 		return
 	}
 	topic := k.have[j.id]

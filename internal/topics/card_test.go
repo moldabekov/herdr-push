@@ -83,6 +83,12 @@ func TestATerminalWithAnAgentGetsNoStartMessage(t *testing.T) {
 	g := offering(t)
 	g.k.Seen(withAgent(tab("t7", 1, "api / 1"), "idle"))
 	same(t, "asked", g.allDue(), []string{"create api / 1 · claude-code @mbp"})
+	// Whatever reports a status there counts as one, named or not.
+	state, app := tab("t8", 2, "api / 2"), tab("t9", 3, "api / 3")
+	state.State, app.App = "working", "pi"
+	g.k.Seen(state)
+	g.k.Seen(app)
+	same(t, "a status alone, an app alone", g.allDue(), []string{"create ⏳ api / 2 · zsh @mbp", "create api / 3 · pi @mbp"})
 }
 
 // A keeper that offers nothing, and one that was given no way to post,
@@ -178,7 +184,10 @@ func TestTheStartMessageGoesWhenNothingIsOfferedAnyMore(t *testing.T) {
 // is left alone. And the message of a terminal that ended goes with its
 // topic.
 func TestTheStartMessageOfATerminalThatIsNotSeenOrHasEndedIsLeftAlone(t *testing.T) {
-	g := offering(t, Topic{ID: "core/vps/t3@1", Thread: 77, Name: "ops / 1 · zsh @vps", Card: 61, Offers: "claude"})
+	g := offering(t,
+		Topic{ID: "core/t5@1", Thread: 75, Name: "api / 5 · zsh @mbp"},
+		Topic{ID: "core/t6@1", Thread: 76, Name: "api / 6 · zsh @mbp", Card: 61, Offers: "codex"})
+	g.later(settleFor)
 	same(t, "not seen", g.allDue(), nil)
 	g = offering(t)
 	g.k.Seen(tab("t7", 1, "api / 1"))
@@ -328,4 +337,16 @@ func TestTheStoreKeepsTheStartMessage(t *testing.T) {
 	if len(state.Topics) != 2 || state.Topics[0] != topics[0] || state.Topics[1] != topics[1] {
 		t.Errorf("loaded %+v, want %+v", state.Topics, topics)
 	}
+}
+
+// The topic of a terminal that ended is on its way out, also while
+// Telegram refuses to delete it. Nothing is posted into it meanwhile.
+func TestATopicThatWaitsForItsDeletionGetsNoStartMessage(t *testing.T) {
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp"})
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.bot.fail = []error{refusal("deleteForumTopic")}
+	g.k.Ended("core", "t7")
+	same(t, "asked", g.settle(), []string{"delete 77"})
+	g.later(settleFor)
+	same(t, "while the deletion waits", g.settle(), nil)
 }

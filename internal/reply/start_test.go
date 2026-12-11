@@ -119,7 +119,7 @@ func TestAStartIsRefusedOnAnyDoubt(t *testing.T) {
 		{"a program in front of the shell", found(func(now *herdr.Terminal) { now.Program, now.OwnFront = "htop", false }), shellTap, "htop runs there"},
 		{"a program that is no shell", found(func(now *herdr.Terminal) { now.Program = "python3" }), shellTap, "python3 is not a shell"},
 		{"a shell under another program", found(func(now *herdr.Terminal) { now.OwnFront = false }), shellTap, "zsh runs there"},
-		{"a front that is unknown", found(func(now *herdr.Terminal) { now.Program, now.OwnFront = "", false }), shellTap, "at its prompt"},
+		{"a front that is unknown", found(func(now *herdr.Terminal) { now.Program, now.OwnFront = "", false }), shellTap, "It is not known whether"},
 		{"a backend that cannot look", func(g *rig) { g.r.Backends["core"] = noLook{g.backend} }, shellTap, "cannot be checked"},
 		{"a source that is not followed", func(g *rig) { g.r.Backends = map[string]herdr.Backend{} }, shellTap, "cannot be checked"},
 	}
