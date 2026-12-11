@@ -988,9 +988,10 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 }
 
 // startApart is how long a terminal takes no second start after one. A
-// shell needs a moment to put the program it starts in front: measured on
-// this machine, between a third of a second and one. Until then a look
-// still finds the shell at its prompt.
+// shell needs a moment to put the program it starts in front. Tried by
+// hand, herdr still reported the shell one second after claude was typed,
+// and claude after three. Until then a look still finds the shell at its
+// prompt.
 const startApart = 10 * time.Second
 
 // shells are the programs a command is typed into: the name the shell of a
