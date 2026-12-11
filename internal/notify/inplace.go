@@ -253,6 +253,9 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 		return Sent{}, true, err
 	}
 	t.chat.rewrote(last.id)
+	// A changed message makes no sound and stays where it is. The log is
+	// where to see that a turn was told this way.
+	t.logf("telegram: the finished turn of %s is written into message %d", agent, last.id)
 	return l.kept(last.id, answer), true, nil
 }
 

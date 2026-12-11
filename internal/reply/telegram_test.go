@@ -176,6 +176,9 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.said = append(b.said, params)
 		id := 500 + len(b.said)
 		result := map[string]any{"message_id": id}
+		if thread := params["message_thread_id"]; thread != nil { // as Telegram does
+			result["message_thread_id"] = thread
+		}
 		if params[filesSent] != nil { // as Telegram does: the picture comes back with a file id
 			photo := []any{map[string]any{"file_id": fmt.Sprintf("pic-%d", id), "width": 800, "height": 400}}
 			result["rich_message"] = map[string]any{"blocks": []any{map[string]any{"type": "details", "blocks": []any{map[string]any{"type": "photo", "photo": photo}}}}}
@@ -1552,5 +1555,62 @@ func TestAQuestionOfInputIsForgottenWithItsMessage(t *testing.T) {
 	g.r.mu.Unlock()
 	if _, known := g.r.target(question); known || left != 0 {
 		t.Errorf("the question is still known (%v), or %d questions are still marked", known, left)
+	}
+}
+
+// topicOfT7 is the topic of the terminal the tests talk to, for a rig that
+// keeps topics.
+const topicOfT7 = 78
+
+// inTopics gives the rig's bot a topic for the agent t7, and none for any
+// other.
+func (g *rig) inTopics() {
+	g.r.Bot.Threads = func(source, address string) (int64, bool) {
+		return topicOfT7, source == "core" && address == "t7"
+	}
+}
+
+// The run that showed a finished turn as a message of its own, in a topic:
+// a prompt arrived there, a choice was tapped on it there, and the agent
+// went on and finished. Nothing came after the prompt in that topic, so the
+// turn belongs into its message.
+func TestInATopicAFinishedTurnIsWrittenIntoThePromptThatWasTapped(t *testing.T) {
+	g := newRichRig(t)
+	g.inTopics()
+	note := g.asks(askLs)
+	if got := g.bot.last()["message_thread_id"]; got != float64(topicOfT7) {
+		t.Fatalf("the prompt went into thread %v, want %d", got, topicOfT7)
+	}
+	g.do(inTopic(tap(1, 123, "key:1", note), topicOfT7))
+	g.becomes("working")
+	if id := g.becomes("idle"); id != note {
+		t.Fatalf("the finished turn came as message %d, want it written into the prompt, %d", id, note)
+	}
+	if text := lastEdit(g, note); !strings.Contains(text, "is done") || !strings.Contains(text, "You chose 1") {
+		t.Errorf("the prompt's message reads %q, want the finished turn with what was chosen", text)
+	}
+	if log := g.log(); !strings.Contains(log, fmt.Sprintf("the finished turn of core/t7 is written into message %d", note)) {
+		t.Errorf("the log does not say where the finished turn went:\n%s", log)
+	}
+}
+
+// The question of Input is a message of the topic. A turn that ends after
+// it is told below it: written into the message above, nobody would see it.
+func TestInATopicAFinishedTurnComesNewAfterTheQuestionOfInput(t *testing.T) {
+	g := newRichRig(t)
+	g.inTopics()
+	note := g.asks(askLs)
+	g.becomes("idle") // written into the prompt, which has Input now
+	g.do(inTopic(tap(1, 123, notify.DataInput, note), topicOfT7))
+	question := g.bot.lastID()
+	if asks, _ := asksToWrite(g.bot.last()); !asks || g.bot.last()["message_thread_id"] != float64(topicOfT7) {
+		t.Fatalf("after the tap the bot sent %v, want its question in the topic", g.bot.last())
+	}
+	if log := g.log(); !strings.Contains(log, "telegram: input asked -> core/t7") {
+		t.Errorf("the log does not tell of the tap on Input:\n%s", log)
+	}
+	g.becomes("working")
+	if id := g.becomes("idle"); id == note || id == question {
+		t.Errorf("the finished turn was written into message %d, want a message of its own below the question", id)
 	}
 }
