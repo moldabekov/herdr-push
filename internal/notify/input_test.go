@@ -38,19 +38,47 @@ func layouts(t *testing.T, run func(t *testing.T, bot *Telegram, api *richBot, m
 	}
 }
 
+// inputAndRead is what the buttons do under a message about an agent that
+// does not wait, when the message shows a screen.
+const inputAndRead = DataInput + " " + DataRead
+
 // An agent that does not wait takes text as its next message. Its
-// notification has a button that asks for that text.
-func TestAMessageAboutAnAgentThatDoesNotWaitOffersInput(t *testing.T) {
+// notification has a button that asks for that text, and beside it one
+// that reads the screen again, as /read does.
+func TestAMessageAboutAnAgentThatDoesNotWaitOffersInputAndRead(t *testing.T) {
 	layouts(t, func(t *testing.T, bot *Telegram, api *richBot, method string) {
 		for _, event := range []string{"done", "error", "look"} {
 			if _, err := bot.Post(context.Background(), about(t, event, "done"), 0); err != nil {
 				t.Fatal(err)
 			}
-			if got := pressable(api.last(method)); got != DataInput {
-				t.Errorf("%s: the buttons do %q, want %q", event, got, DataInput)
+			if got := pressable(api.last(method)); got != inputAndRead {
+				t.Errorf("%s: the buttons do %q, want %q", event, got, inputAndRead)
 			}
 		}
 	})
+}
+
+// A message without a screen comes from a setup where screens are not
+// read, and Read could only say so. As under a prompt, it is left out.
+func TestAMessageThatShowsNoScreenOffersNoRead(t *testing.T) {
+	layouts(t, func(t *testing.T, bot *Telegram, api *richBot, method string) {
+		m := about(t, "done", "done")
+		m.Screen, m.Full = "", ""
+		if _, err := bot.Post(context.Background(), m, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := pressable(api.last(method)); got != DataInput {
+			t.Errorf("the buttons do %q, want %q alone", got, DataInput)
+		}
+	})
+}
+
+func TestInputAndReadShareOneRow(t *testing.T) {
+	bot, _ := richly(t)
+	rows := bot.Layout(about(t, "done", "done"), true).Rows
+	if len(rows) != 1 || len(rows[0]) != 2 || rows[0][0].Text != "✏️ Input" || rows[0][1].Text != "📄 Read" {
+		t.Errorf("the rows are %+v, want Input and Read side by side", rows)
+	}
 }
 
 // Text typed into a prompt with choices may press one of them. So a message

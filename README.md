@@ -216,6 +216,8 @@ The log names every tap on Input (`input asked -> …`), every text and key that
 
 **When an agent does not wait for anything**, its notifications have the button **✏️ Input**: a finished turn, an error, a screen that `/read` sent. Tap it, and the bot asks for your text with a message that opens the reply field of your app. What you write there is typed into the agent whole and sent with Enter, as its next message. That holds for a line that begins with a slash too: `/help` there is the agent's command, not the bot's. A reply to any of its notifications does the same without the button, except that the bot's own commands, listed below, are obeyed there.
 
+Beside it is **📄 Read**, which does what a reply `/read` does: the agent's screen as it is now comes as a new message. If the agent asks something by then, that message shows the prompt with its choices. A message that shows no screen has no Read: with `screen_lines = 0` there is nothing to send.
+
 The bot keeps nothing in mind between the tap and your text: your text reaches the agent because it is a reply to the bot's question, and a message that is no reply reaches nobody. If the agent started to ask something meanwhile, the text is not typed, and you get what it asks instead. A tap on Input while the agent asks does the same.
 
 **A message that shows what an agent asks has no Input.** Text that is typed into a prompt with choices can press one of them: a `2` at its start picks the second. There it stays a command, `/type`.
