@@ -1143,3 +1143,29 @@ func TestATurnThatRunsAfterTheStreamWasLostHasNoKnownStart(t *testing.T) {
 		t.Errorf("the finished turn says it began at %+v", seen.got)
 	}
 }
+
+// The watcher knows every agent with a status, so it is the one to say
+// whether a notification's agent can be named without its address.
+func TestANotificationSaysWhetherItsAgentIsAlone(t *testing.T) {
+	all := &fakeNotifier{name: "all"}
+	w := &Watcher{Targets: []Target{{Notifier: all, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+	b := &fakeBackend{}
+	w.Observe(agent("t1", "working"), true)
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 1)
+	w.Observe(agent("t2", "working"), true) // another pane of the same tab, with the same program
+	w.Notify(context.Background(), b, agent("t1", "blocked"), "blocked", 2)
+	// herdr says that pane ended: its agent has no status any more.
+	w.Observe(agent("t2", ""), false)
+	w.Notify(context.Background(), b, agent("t1", "done"), "done", 3)
+	if len(all.got) != 3 {
+		t.Fatalf("%d notifications, want 3", len(all.got))
+	}
+	for i, want := range []bool{true, false, true} {
+		if all.got[i].Alone != want {
+			t.Errorf("notification %d: Alone = %v, want %v (%s)", i, all.got[i].Alone, want, all.got[i].Headline())
+		}
+	}
+	if got := all.got[2].Headline(); got != "✅ api / 1 · claude-code is done" {
+		t.Errorf("Headline = %q", got)
+	}
+}

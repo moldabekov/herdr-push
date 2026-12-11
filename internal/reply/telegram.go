@@ -292,7 +292,7 @@ func (t *Telegram) Delivered(d watch.Delivery) {
 		return
 	}
 	key := d.Agent.Key()
-	t.remember(id, key, rich{sent: d.Sent, about: label(d.Agent)})
+	t.remember(id, key, rich{sent: d.Sent, about: d.Message.Subject()})
 	if d.Message.Event != "blocked" {
 		return
 	}
@@ -682,7 +682,7 @@ func (t *Telegram) tapInput(ctx context.Context, c *callback, s seen) {
 		t.again(ctx, note, s.agent.Key())
 		return
 	}
-	name := label(s.agent)
+	name := t.label(s.agent)
 	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
 	id, err := t.Bot.Ask(sctx, fmt.Sprintf(askForText, html.EscapeString(name)), note, fmt.Sprintf(askingField, name))
@@ -721,10 +721,11 @@ func (t *Telegram) whole(ctx context.Context, s seen) (string, error) {
 }
 
 // about returns a message about an agent that asks nothing of the person.
-func about(a herdr.Agent, screen string) notify.Message {
+func (t *Telegram) about(a herdr.Agent, screen string) notify.Message {
 	return notify.Message{
 		Event: "look", Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Screen: screen,
+		Alone: notify.Alone(a, t.Watcher.Agents()),
 	}
 }
 
@@ -760,7 +761,7 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 		t.say(ctx, replyTo, look(screen, t.ScreenLines)+"\n"+changedMeanwhile)
 		return
 	}
-	m := about(a, screen)
+	m := t.about(a, screen)
 	if s.waits() {
 		m.Event = "blocked"
 	}
@@ -771,7 +772,7 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 	if !ok {
 		return
 	}
-	t.remember(id, a.Key(), rich{sent: sent, about: label(a)})
+	t.remember(id, a.Key(), rich{sent: sent, about: m.Subject()})
 	if !arms {
 		return
 	}
@@ -818,7 +819,7 @@ func (t *Telegram) showUnseen(ctx context.Context, replyTo int64, s seen) {
 		t.say(ctx, replyTo, screensOff+"\n"+changedMeanwhile)
 		return
 	}
-	m := about(a, "")
+	m := t.about(a, "")
 	m.Event = "blocked"
 	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
@@ -954,7 +955,7 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
 		if !t.chosen(ctx, note, choiceLine(k, name)) {
-			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(s.agent)))
+			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(t.label(s.agent)))
 		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
 	}
@@ -1076,7 +1077,7 @@ func (t *Telegram) keys(ctx context.Context, r answer, keys []string) {
 	if r.s.waits() {
 		t.settle(ctx, r.note, markAnswered, answeredHere)
 	}
-	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(label(r.s.agent)))
+	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(strings.Join(keys, " "))+" in "+html.EscapeString(t.label(r.s.agent)))
 	t.logf("telegram: keys %s -> %s", strings.Join(keys, " "), r.s.agent.Key())
 }
 
@@ -1129,7 +1130,7 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 		return
 	}
 	t.chosen(ctx, r.note, choiceLine(text, name))
-	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(label(r.s.agent)))
+	t.say(ctx, r.id, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(t.label(r.s.agent)))
 	t.logf("telegram: choice %s -> %s", text, r.s.agent.Key())
 }
 
@@ -1143,13 +1144,21 @@ func (t *Telegram) send(ctx context.Context, r answer, text string, force bool) 
 		t.say(ctx, r.id, "Couldn't send it: "+html.EscapeString(err.Error()))
 		return false
 	}
-	t.say(ctx, r.id, "📨 Sent to "+html.EscapeString(label(r.s.agent)))
+	t.say(ctx, r.id, "📨 Sent to "+html.EscapeString(t.label(r.s.agent)))
 	t.logf("telegram: sent %d characters -> %s", len(text), r.s.agent.Key())
 	return true
 }
 
-func label(a herdr.Agent) string {
-	return notify.Place(a.Where, a.Address) + " · " + a.Name()
+// label names an agent as the bot speaks of it now, see notify.Subject. A
+// message that tells of the agent has a name of its own, the one it was
+// sent with.
+func (t *Telegram) label(a herdr.Agent) string {
+	return among(a, t.Watcher.Agents())
+}
+
+// among names an agent among the agents there are.
+func among(a herdr.Agent, all []herdr.Agent) string {
+	return notify.Subject(a.Where, a.Address, a.Name(), notify.Alone(a, all))
 }
 
 func tail(s string, n int) string {
@@ -1174,12 +1183,12 @@ func (t *Telegram) list() string {
 		if ri != rj {
 			return ri < rj
 		}
-		return label(agents[i]) < label(agents[j])
+		return among(agents[i], agents) < among(agents[j], agents)
 	})
 	icon := map[string]string{"blocked": "⚠️", "error": "❌", "working": "⏳", "done": "✅", "idle": "💤"}
 	var b strings.Builder
 	for _, a := range agents {
-		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(label(a)), html.EscapeString(a.State))
+		fmt.Fprintf(&b, "%s %s — %s", icon[a.State], html.EscapeString(among(a, agents)), html.EscapeString(a.State))
 		if a.Title != "" {
 			b.WriteString(": " + html.EscapeString(a.Title))
 		}

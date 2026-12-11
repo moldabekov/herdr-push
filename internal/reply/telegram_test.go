@@ -108,6 +108,8 @@ type fakeBot struct {
 	onEdit           func() // runs when a message's text is changed
 	// noAsk refuses every message that asks the person to write.
 	noAsk bool
+	// onRich runs once, while the next rich message is on its way.
+	onRich func()
 }
 
 type call struct {
@@ -172,6 +174,12 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: RICH_MESSAGE_INVALID"}`)
 			return
+		}
+		if during := b.onRich; during != nil {
+			b.onRich = nil
+			b.mu.Unlock()
+			during()
+			b.mu.Lock()
 		}
 		b.said = append(b.said, params)
 		id := 500 + len(b.said)
@@ -720,7 +728,7 @@ func TestReadOfAnAgentThatDoesNotWaitIsOnlyALook(t *testing.T) {
 	g.becomes("working")
 	g.backend.show("Compiling <main>...")
 	g.do(msg(1, 123, "/read", note))
-	want := "<b>👀 api / 1 (t7) · claude-code</b>\nFix tests\n<pre>Compiling &lt;main&gt;...</pre>"
+	want := "<b>👀 api / 1 · claude-code</b>\nFix tests\n<pre>Compiling &lt;main&gt;...</pre>"
 	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != notify.DataInput {
 		t.Errorf("Read sent %q with buttons %q, want Input alone", text, g.bot.buttons())
 	}
@@ -856,7 +864,7 @@ func TestRepliesReachOnlyTheRightAgentFromTheRightChat(t *testing.T) {
 	}
 	g.bot.mu.Unlock()
 	texts := g.bot.texts()
-	want := []string{"📨 Sent to api / 1 (t7)", "⌨️ Pressed esc in api / 1 (t7)", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⏳ api / 1 (t7) · claude-code — working: Fix tests"}
+	want := []string{"📨 Sent to api / 1", "⌨️ Pressed esc in api / 1", "Reply to a notification", "I don't know which agent", "<pre>Allow &lt;edit&gt;?</pre>", "⏳ api / 1 · claude-code — working: Fix tests"}
 	for i, w := range want {
 		if !strings.Contains(texts[i], w) {
 			t.Errorf("reply %d = %q, want it to contain %q", i, texts[i], w)
@@ -1390,7 +1398,7 @@ func TestATapOnInputAsksForTheTextAndTheReplyIsSentWhole(t *testing.T) {
 	}
 	g.do(tap(1, 123, notify.DataInput, told))
 	question := g.bot.last()
-	if asks, to := asksToWrite(question); !asks || to != float64(told) || !strings.Contains(shown(question), "api / 1 (t7) · claude-code") {
+	if asks, to := asksToWrite(question); !asks || to != float64(told) || !strings.Contains(shown(question), "api / 1 · claude-code") {
 		t.Fatalf("after the tap the bot sent %v, want a question for the text that answers message %d", question, told)
 	}
 	if a := g.bot.answers(); len(a) != 1 || a[0] != "" {
@@ -1612,5 +1620,47 @@ func TestInATopicAFinishedTurnComesNewAfterTheQuestionOfInput(t *testing.T) {
 	g.becomes("working")
 	if id := g.becomes("idle"); id == note || id == question {
 		t.Errorf("the finished turn was written into message %d, want a message of its own below the question", id)
+	}
+}
+
+// t8 is another pane of the tab of t7, with the same program: by place and
+// name the two read alike.
+func t8(state string) herdr.Agent {
+	a := t7(state)
+	a.Address, a.Title = "t8", "Write docs"
+	return a
+}
+
+// Two agents that read alike are told apart by their addresses, wherever
+// the bot names them.
+func TestAgentsThatReadAlikeAreNamedWithTheirAddresses(t *testing.T) {
+	g := newRig(t)
+	g.sees(t8("working"))
+	note := g.asks(askLs)
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<b>⚠️ api / 1 (t7) · claude-code") {
+		t.Errorf("the prompt reads %q, want the address in its heading", text)
+	}
+	g.becomes("working")
+	g.do(msg(1, 123, "go on", note), msg(2, 123, "/agents", 0))
+	texts := g.bot.texts()
+	if said := texts[len(texts)-2]; said != "📨 Sent to api / 1 (t7) · claude-code" {
+		t.Errorf("the bot said %q", said)
+	}
+	list := texts[len(texts)-1]
+	if !strings.Contains(list, "api / 1 (t7) · claude-code") || !strings.Contains(list, "api / 1 (t8) · claude-code") {
+		t.Errorf("the list of agents reads %q, want both with their addresses", list)
+	}
+}
+
+func TestAnAgentOnAnotherMachineIsNamedWithItsMachine(t *testing.T) {
+	g := newRig(t)
+	g.backend.show(askLs)
+	g.sees(herdr.Agent{Source: "core", Address: "prod/t3", App: "claude-code", Where: "ops / 1", State: "blocked"})
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<b>⚠️ ops / 1 (prod) · claude-code") {
+		t.Errorf("the prompt reads %q, want the machine and no more of the address", text)
+	}
+	g.do(msg(1, 123, "/agents", 0))
+	if list := g.bot.lastText(); !strings.Contains(list, "ops / 1 (prod) · claude-code") {
+		t.Errorf("the list of agents reads %q", list)
 	}
 }
