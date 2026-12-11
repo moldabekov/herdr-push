@@ -248,3 +248,74 @@ func TestARequestThatLeftIsNotSaidToBeUnsent(t *testing.T) {
 		t.Errorf("got %v; a request that left must fail without saying it never left", err)
 	}
 }
+
+// Telegram answers with a status of 500 and up when its own servers fail.
+// The error says so in a type, whatever the body is: a gateway in front of
+// the Bot API answers with a page of its own.
+func TestAFailureOfTelegramsOwnIsUnavailable(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusInternalServerError, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`},
+		{http.StatusBadGateway, `{"ok":false,"error_code":502,"description":"Bad Gateway"}`},
+		{http.StatusBadGateway, `<html><body><h1>502 Bad Gateway</h1></body></html>`},
+		{http.StatusServiceUnavailable, ``},
+		{http.StatusGatewayTimeout, `<html>504 Gateway Time-out</html>`},
+	} {
+		err := answering(t, c.status, c.body).Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+		var down *Unavailable
+		if !errors.As(err, &down) || down.Status != c.status || down.Method != "sendRichMessage" {
+			t.Errorf("%d %q: got %v, want Unavailable with that status and method", c.status, c.body, err)
+			continue
+		}
+		// The log reads as it did before the error had a type.
+		if want := fmt.Sprintf("telegram sendRichMessage: HTTP %d: %s", c.status, c.body); err.Error() != want {
+			t.Errorf("%d: the error reads %q, want %q", c.status, err, want)
+		}
+		if strings.Contains(err.Error(), testToken) {
+			t.Errorf("the error shows the token: %v", err)
+		}
+	}
+}
+
+// Every other answer tells something about the request itself, or nothing
+// at all. None of them is a failure of Telegram's servers.
+func TestAnAnswerBelow500IsNotUnavailable(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}`},
+		{http.StatusBadRequest, `<html>nope</html>`},
+		{http.StatusNotFound, `{"ok":false,"error_code":404,"description":"Not Found"}`},
+		{http.StatusTooManyRequests, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5","parameters":{"retry_after":5}}`},
+		{http.StatusOK, `{"ok":false,"error_code":400,"description":"Bad Request"}`},
+		{http.StatusOK, `not json`},
+	} {
+		err := answering(t, c.status, c.body).Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+		var down *Unavailable
+		if err == nil || errors.As(err, &down) {
+			t.Errorf("%d %q: got %v, want an error that is not Unavailable", c.status, c.body, err)
+		}
+	}
+}
+
+// The type is Telegram's. What a 502 of another service means for a message
+// sent twice is not known here, so it stays an error like any other.
+func TestAFailureOfAnotherServiceIsNotUnavailable(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer s.Close()
+	for _, n := range []Notifier{&Webhook{URL: s.URL}, &Discord{URL: s.URL}, &Slack{URL: s.URL}, &Ntfy{Server: s.URL, Topic: "t"}} {
+		_, err := n.Send(context.Background(), blocked)
+		var down *Unavailable
+		if err == nil || errors.As(err, &down) {
+			t.Errorf("%s: got %v, want an error that is not Unavailable", n.Name(), err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "HTTP 502") {
+			t.Errorf("%s: the error reads %q, want it to name the status", n.Name(), err)
+		}
+	}
+}

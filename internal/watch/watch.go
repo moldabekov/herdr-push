@@ -308,6 +308,11 @@ const (
 	// machine is sent again. It doubles with every try: a machine that just
 	// woke up, or changed networks, has no route for a few seconds.
 	unsentPause = 2 * time.Second
+	// downPause is the wait before a notification that Telegram's servers
+	// failed to take is sent again. It doubles with every try. Such a
+	// failure lasts from seconds to minutes, so the tries are spread wider
+	// than for a lost route: the last comes 70 seconds after the first.
+	downPause = 10 * time.Second
 )
 
 // Notify builds the message for an event and sends it to every target that
@@ -388,9 +393,16 @@ type again struct{ pause, wait time.Duration }
 //
 // A service that refused the message for sending too much says how long: it
 // is asked again with that time on top, and waits itself. A message that
-// never left the machine goes again after a pause. After every other
-// failure the message may have arrived, and sending it again could show a
-// prompt twice.
+// never left the machine goes again after a pause.
+//
+// So does one that Telegram's own servers failed to take. It has most
+// likely not arrived, and a prompt nobody is told of leaves an agent
+// waiting. Now and then it did arrive, and is then there twice: the copy
+// the bot got no answer for is unknown to it and answers nothing.
+//
+// After every other failure, above all a send that got no answer in time,
+// nothing says whether the message arrived. It is not sent again: on a
+// poor connection that would show most prompts twice.
 func retry(err error, try int) (again, bool) {
 	var refusal *notify.RateLimited
 	if errors.As(err, &refusal) {
@@ -399,6 +411,10 @@ func retry(err error, try int) (again, bool) {
 	var unsent *notify.NotSent
 	if errors.As(err, &unsent) {
 		return again{pause: unsentPause << (try - 1)}, true
+	}
+	var down *notify.Unavailable
+	if errors.As(err, &down) {
+		return again{pause: downPause << (try - 1)}, true
 	}
 	return again{}, false
 }

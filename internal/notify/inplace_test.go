@@ -275,8 +275,11 @@ func TestAChangeThatFailedIsNotSentAsANewMessage(t *testing.T) {
 		return numbered(method)
 	}
 	api.mu.Unlock()
-	if _, err := bot.Send(context.Background(), done(t)); err == nil || api.count(methodSendRich) != 1 {
-		t.Fatalf("err %v after %v, want an error and no new message", err, api.methods())
+	_, err := bot.Send(context.Background(), done(t))
+	// The error has the type by which the watcher knows to send it again.
+	var down *Unavailable
+	if !errors.As(err, &down) || api.count(methodSendRich) != 1 {
+		t.Fatalf("err %v after %v, want Unavailable and no new message", err, api.methods())
 	}
 	api.mu.Lock()
 	api.reply = numbered

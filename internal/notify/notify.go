@@ -186,7 +186,7 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 	defer func() { _ = resp.Body.Close() }()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if resp.StatusCode/100 != 2 {
-		return out, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(truncate(string(out), 300)))
+		return out, &statusError{code: resp.StatusCode, text: strings.TrimSpace(truncate(string(out), 300))}
 	}
 	if err != nil {
 		// The body broke off. That is a failed request, not an answer that
@@ -198,6 +198,17 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 	}
 	return out, nil
 }
+
+// statusError is the error of a request that was answered with an HTTP
+// status that is no success. It keeps the status for a caller that knows
+// what the status means at its service: the body cannot be relied on to say
+// it, since a gateway answers with a page of its own.
+type statusError struct {
+	code int
+	text string // the start of the body
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.code, e.text) }
 
 // hostOf names the host of a URL for an error message, without the rest.
 func hostOf(target string) string {

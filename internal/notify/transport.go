@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -43,6 +44,23 @@ func rejected(method string, answer []byte) error {
 	}
 	return &Rejected{Method: method, Code: resp.Code, Description: resp.Description}
 }
+
+// Unavailable is the error of a request that Telegram answered with a
+// failure of its own, an HTTP status of 500 or more: its servers were down
+// or too busy. Most such requests did nothing. One may have arrived all the
+// same, so whoever makes it again must accept that it arrives twice.
+//
+// Every call can fail with it, also one that must not be made twice, such
+// as the making of a topic. It gives no leave to repeat a call: only the
+// watcher does so, and only for a notification.
+type Unavailable struct {
+	Method string
+	Status int
+	Err    error
+}
+
+func (e *Unavailable) Error() string { return fmt.Sprintf("telegram %s: %v", e.Method, e.Err) }
+func (e *Unavailable) Unwrap() error { return e.Err }
 
 // File goes along with a call. Parameters point at it as attach://Name.
 type File struct {
@@ -125,6 +143,10 @@ func (t *Telegram) do(ctx context.Context, method string, body []byte, header ht
 		}
 		if t.Token != "" && strings.Contains(err.Error(), t.Token) { // belt and braces
 			return fmt.Errorf("telegram %s: %s", method, strings.ReplaceAll(err.Error(), t.Token, "<token>"))
+		}
+		var status *statusError
+		if errors.As(err, &status) && status.code >= http.StatusInternalServerError {
+			return &Unavailable{Method: method, Status: status.code, Err: err}
 		}
 		return fmt.Errorf("telegram %s: %w", method, err)
 	}
