@@ -44,11 +44,17 @@ type Message struct {
 	// Started is when the turn began that the event belongs to; zero when
 	// nobody saw it begin. It never leaves in a webhook.
 	Started time.Time `json:"-"`
+	// Alone says that no other agent reads as this one does, see Alone. Its
+	// address is then left out of what a person is shown. Whoever builds
+	// the message says so. Unsaid, the address shows: two prompts must not
+	// read alike by an oversight. It never leaves in a webhook, which has
+	// the address in a field of its own.
+	Alone bool `json:"-"`
 }
 
-// Place names where an agent runs: its space and tab, then its address.
-// The address is always shown because it carries the machine (vps/t3), and
-// two machines can have the same space and tab label.
+// Place names where an agent runs: its space and tab, then what tells it
+// apart there, in brackets: an address, or a machine. What that is, the
+// caller decides, see Subject.
 func Place(where, address string) string {
 	switch {
 	case where == "":
@@ -60,28 +66,24 @@ func Place(where, address string) string {
 }
 
 // Headline is the first line of a notification, e.g.
-// "⚠️ api / 1 (vps/t3) · claude-code needs you".
+// "⚠️ api / 1 · claude-code needs you". It names the agent by its Subject.
 func (m Message) Headline() string {
-	name := m.App
-	if name == "" {
-		name = "agent"
-	}
-	where := Place(m.Where, m.Address)
+	who := m.Subject()
 	switch m.Event {
 	case "blocked":
 		need := "needs you"
 		if m.Kind != "" {
 			need = "needs " + m.Kind
 		}
-		return fmt.Sprintf("⚠️ %s · %s %s", where, name, need)
+		return fmt.Sprintf("⚠️ %s %s", who, need)
 	case "error":
-		return fmt.Sprintf("❌ %s · %s hit an error", where, name)
+		return fmt.Sprintf("❌ %s hit an error", who)
 	case "test":
 		return "🔔 herdr-push test"
 	case "look":
-		return fmt.Sprintf("👀 %s · %s", where, name)
+		return fmt.Sprintf("👀 %s", who)
 	default:
-		return fmt.Sprintf("✅ %s · %s is done", where, name)
+		return fmt.Sprintf("✅ %s is done", who)
 	}
 }
 

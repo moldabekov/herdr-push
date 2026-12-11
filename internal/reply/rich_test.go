@@ -18,8 +18,8 @@ import (
 const (
 	// What was chosen stands at the end of a message, not in its heading.
 	chose1   = "<p>✓ You chose 1 · Yes</p>"
-	fromHere = "<h3>✓ api / 1 (t7) · claude-code: answered from here</h3>"
-	gone     = "<h3>◽ api / 1 (t7) · claude-code: no longer asked</h3>"
+	fromHere = "<h3>✓ api / 1 · claude-code: answered from here</h3>"
+	gone     = "<h3>◽ api / 1 · claude-code: no longer asked</h3>"
 )
 
 // The message that asked says what became of it: nobody has to look for a
@@ -27,7 +27,7 @@ const (
 func TestAPromptAnsweredFromTelegramSaysWhatWasChosen(t *testing.T) {
 	g := newRichRig(t)
 	note := g.asks(askLs)
-	if text := g.bot.lastText(); !strings.HasPrefix(text, "<h3>⚠️ api / 1 (t7) · claude-code") || g.bot.buttons() != "key:1 key:2 key:esc read" {
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<h3>⚠️ api / 1 · claude-code") || g.bot.buttons() != "key:1 key:2 key:esc read" {
 		t.Fatalf("the notification was %q with buttons %q, want the rich layout", text, g.bot.buttons())
 	}
 	keysAtEdit := "the heading never changed"
@@ -81,14 +81,14 @@ func TestAPlainPromptStillGetsItsPressedMessage(t *testing.T) {
 	g := newRichRig(t)
 	g.bot.noRich = true
 	note := g.asks(askLs)
-	if text := g.bot.lastText(); !strings.HasPrefix(text, "<b>⚠️ api / 1 (t7) · claude-code") || g.bot.buttons() != "key:1 key:2 key:esc read" {
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<b>⚠️ api / 1 · claude-code") || g.bot.buttons() != "key:1 key:2 key:esc read" {
 		t.Fatalf("the notification was %q with buttons %q, want the plain layout", text, g.bot.buttons())
 	}
 	g.do(tap(1, 123, "key:1", note))
 	if _, keys := g.backend.typed(); keys != "t7: 1" {
 		t.Errorf("keys = %q", keys)
 	}
-	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 (t7) · claude-code" {
+	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 · claude-code" {
 		t.Errorf("the bot said %q", text)
 	}
 	if e := g.bot.edits(); len(e) != 0 {
@@ -104,7 +104,7 @@ func TestAHeadingThatCannotBeChangedFallsBackToThePressedMessage(t *testing.T) {
 	if _, keys := g.backend.typed(); keys != "t7: 1" {
 		t.Errorf("keys = %q", keys)
 	}
-	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 (t7) · claude-code" {
+	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 · claude-code" {
 		t.Errorf("the bot said %q, want the confirmation the heading could not give", text)
 	}
 	if !strings.Contains(g.log(), "can't be edited") {
@@ -122,7 +122,7 @@ func TestATypedChoiceMarksThePromptAndKeepsItsConfirmation(t *testing.T) {
 	if e := g.bot.edits(); len(e) != 1 || e[0].id != note || !strings.HasPrefix(e[0].html, fromHere) || !strings.HasSuffix(e[0].html, chose1) {
 		t.Errorf("edits = %+v", e)
 	}
-	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 (t7) · claude-code" {
+	if text := g.bot.lastText(); text != "⌨️ Pressed 1 · Yes in api / 1 · claude-code" {
 		t.Errorf("a typed reply is answered where it was typed; the bot said %q", text)
 	}
 }
@@ -254,7 +254,7 @@ func TestReadShowsTheRichLayout(t *testing.T) {
 	g.do(msg(1, 123, "/read", note))
 	fresh := g.bot.lastID()
 	text := g.bot.lastText()
-	if fresh == note || !strings.HasPrefix(text, "<h3>⚠️ api / 1 (t7) · claude-code") || !strings.Contains(text, `<img src="tg://photo?id=screen"/>`) {
+	if fresh == note || !strings.HasPrefix(text, "<h3>⚠️ api / 1 · claude-code") || !strings.Contains(text, `<img src="tg://photo?id=screen"/>`) {
 		t.Fatalf("Read sent %q", text)
 	}
 	if g.bot.buttons() != "key:1 key:2 key:esc read" || g.bot.last()[filesSent] != float64(1) {
@@ -282,7 +282,7 @@ func TestReadOfAnAgentThatDoesNotWaitShowsItsScreenWithoutChoices(t *testing.T) 
 	g.backend.show("Compiling <main>...")
 	g.do(msg(1, 123, "/read", note))
 	text := g.bot.lastText()
-	if !strings.HasPrefix(text, "<h3>👀 api / 1 (t7) · claude-code</h3>") || !strings.Contains(text, "<details open>") {
+	if !strings.HasPrefix(text, "<h3>👀 api / 1 · claude-code</h3>") || !strings.Contains(text, "<details open>") {
 		t.Errorf("Read sent %q", text)
 	}
 	if g.bot.buttons() != notify.DataInput || g.bot.last()[filesSent] != float64(1) {
@@ -542,8 +542,8 @@ func TestReadOfAPromptBesideAPanelIsAnsweredAlthoughThePanelChanged(t *testing.T
 }
 
 const (
-	seeNewer = "<h3>◽ api / 1 (t7) · claude-code: see the newer message</h3>"
-	notYet   = "<h3>◽ api / 1 (t7) · claude-code: not answered from here · reply /read</h3>"
+	seeNewer = "<h3>◽ api / 1 · claude-code: see the newer message</h3>"
+	notYet   = "<h3>◽ api / 1 · claude-code: not answered from here · reply /read</h3>"
 )
 
 // headings returns the heading each message was last changed to.
@@ -746,7 +746,7 @@ func TestAFailedPressIsNotSaidToHavePressedNothing(t *testing.T) {
 }
 
 // finished is how a message is headed that shows a finished turn.
-const finished = "<h3>✅ api / 1 (t7) · claude-code is done</h3>"
+const finished = "<h3>✅ api / 1 · claude-code is done</h3>"
 
 // lastEdit returns what a message was last changed to.
 func lastEdit(g *rig, id int64) string {
@@ -941,5 +941,40 @@ func TestAChoiceThatCouldNotBePressedIsNotToldWithTheFinishedTurn(t *testing.T) 
 	g.becomes("done")
 	if html := lastEdit(g, note); !strings.HasPrefix(html, finished) || strings.Contains(html, "You chose") {
 		t.Errorf("the message ends up as\n%s", html)
+	}
+}
+
+// A message has one name for its agent. The heading that later says what
+// became of it uses that name, also when an agent that reads alike has
+// appeared meanwhile.
+func TestAHeadingKeepsTheNameItsMessageWasSentWith(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	g.sees(t8("working"))
+	g.do(tap(1, 123, "key:1", note))
+	if h := headings(g); h[note] != fromHere {
+		t.Errorf("the heading reads %q, want %q", h[note], fromHere)
+	}
+	// What the bot looks at from now on has the address.
+	g.becomes("working")
+	g.backend.show("Compiling...")
+	g.do(msg(2, 123, "/read", note))
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<h3>👀 api / 1 (t7) · claude-code</h3>") {
+		t.Errorf("Read sent %q, want the address now that another agent reads alike", text)
+	}
+}
+
+// The name is the one in the message, not one made up when the message has
+// arrived: an agent that reads alike may appear while it is on its way.
+func TestAHeadingKeepsItsNameThoughATwinAppearsWhileTheMessageIsSent(t *testing.T) {
+	g := newRichRig(t)
+	g.bot.onRich = func() { g.w.Observe(t8("working"), true) }
+	note := g.asks(askLs)
+	if text := g.bot.lastText(); !strings.HasPrefix(text, "<h3>⚠️ api / 1 · claude-code") {
+		t.Fatalf("the prompt reads %q, want no address: it was alone when the message was made", text)
+	}
+	g.do(tap(1, 123, "key:1", note))
+	if h := headings(g); h[note] != fromHere {
+		t.Errorf("the heading reads %q, want %q", h[note], fromHere)
 	}
 }

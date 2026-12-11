@@ -8,7 +8,7 @@ It works with both herdr runtimes:
 - **the herdr TUI** (`herdr` server)
 
 ```
-⚠️ api / 1 (t7) · claude-code needs permission
+⚠️ api / 1 · claude-code needs permission
 Fix the flaky login test — Run rm -rf build?
 ┌──────────────────────────────┐
 │ Allow this command?          │
@@ -21,7 +21,7 @@ Tap a choice or reply with its number · /type your text · /keys esc · /read
 [ ⎋ Esc ] [ 📄 Read ]
 ```
 
-The address in brackets says where the agent runs: `t7` is on this machine, `vps/t7` on the machine herdr calls `vps`.
+A message names its agent by the space, the tab and the program. An agent on another machine also has that machine in brackets: `ops / 1 (vps) · claude-code`. The address of the terminal, `t7` or `vps/t7`, is left out, because the herdr window does not show it. It appears only where nothing else tells two agents apart: while two agents on one machine have the same place and the same program, say in two panes of one tab, each has its whole address, `api / 1 (t7) · claude-code`, and an agent of which herdr knows no place is named by its address alone.
 
 The herdr mobile app shows a banner only while it is open, because iOS closes SSH in the background. herdr-push runs next to your agents and pushes through a service your phone already listens to.
 
@@ -192,7 +192,7 @@ device_key = "${BARK_DEVICE_KEY}"
 
 ### Webhook
 
-herdr-push POSTs the event as JSON: `event`, `headline`, `detail`, `source`, `address`, `app`, `title`, `where`, `kind`, `msg`, `screen` and `time`. With `secret` set, the body is signed with HMAC-SHA256 in `X-Herdr-Push-Signature: sha256=<hex>`.
+herdr-push POSTs the event as JSON: `event`, `headline`, `detail`, `source`, `address`, `app`, `title`, `where`, `kind`, `msg`, `screen` and `time`. The `headline` names the agent as a message does, so the terminal's address is mostly not in it; take that from `address`. With `secret` set, the body is signed with HMAC-SHA256 in `X-Herdr-Push-Signature: sha256=<hex>`.
 
 ```toml
 [[notify]]
@@ -237,7 +237,7 @@ Replies are a remote keyboard, so herdr-push limits them.
 - In a private chat with the bot, the sender must be the person the chat belongs to.
 - In a group, set `allowed_users` to the Telegram user ids that may answer. herdr-push does not start with `reply = true` on a group without it. Messages posted in the name of the group (anonymous admins) are ignored.
 
-**Where.** A reply acts only on the machines in `reply_machines`. Left out, that is `["local"]`: the machine that runs herdr-push. Add others by the name in their address (`prod` for `prod/t3`), or `"*"` for all. Agents on other machines still notify; their messages have no buttons and say that replies are off there. `/read` works for them.
+**Where.** A reply acts only on the machines in `reply_machines`. Left out, that is `["local"]`: the machine that runs herdr-push. Add others by the name a message shows in brackets, which is the first part of their address (`prod` for `prod/t3`), or `"*"` for all. Agents on other machines still notify; their messages have no buttons and say that replies are off there. `/read` works for them.
 
 **Which prompt.** herdr says "blocked" for one prompt and for the next alike. So while an agent waits, herdr-push presses a key only when all of this holds:
 
