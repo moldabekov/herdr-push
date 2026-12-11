@@ -92,8 +92,10 @@ func TestAFinishedTurnUpdatesTheAgentsLastMessage(t *testing.T) {
 	if c.params["message_id"] != float64(1) || string(media) != `[{"id":"screen","media":{"media":"attach://screen_file","type":"photo"}}]` || c.files[photoFile] == "" {
 		t.Errorf("message %v is changed with media %s and %d files; want message 1 with a new picture", c.params["message_id"], media, len(c.files))
 	}
-	if markup, _ := json.Marshal(c.params["reply_markup"]); string(markup) != `{"inline_keyboard":[]}` {
-		t.Errorf("reply_markup %s, want the buttons taken away", markup)
+	// The buttons of the prompt go. The agent takes text now, so the
+	// message has the button that asks for it.
+	if got := pressable(c); got != DataInput {
+		t.Errorf("the buttons do %q, want %q alone", got, DataInput)
 	}
 	if sent.ID != "1" || sent.Photo != "redrawn" || !strings.Contains(sent.Body, "main.go is a minimal Go program.") {
 		t.Errorf("what is kept of the message: %+v", sent)

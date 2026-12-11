@@ -592,7 +592,7 @@ func (t *Telegram) say(ctx context.Context, replyTo int64, text string) {
 }
 
 const help = `<b>herdr-push</b>
-Reply to a notification to send that agent a message.
+Tap ✏️ Input under a notification, or reply to it, to send that agent a message. Your text is sent whole.
 When it asks something: tap a choice, or reply with its number.
 In a reply:
 /type your text — type text into what it asks, and press Enter
@@ -619,14 +619,56 @@ func (t *Telegram) answerTap(ctx context.Context, c *callback, text string) {
 	}
 }
 
-// dropButtons removes a message's buttons once it can answer nothing more.
+// dropButtons removes the buttons a message had for what its agent asked,
+// once it can answer that no more. A message that shows a finished turn by
+// now keeps its own.
 func (t *Telegram) dropButtons(ctx context.Context, messageID int64) {
+	t.unbutton(ctx, messageID, false)
+}
+
+// unbutton is dropButtons, and with all it removes every button: an agent
+// that is gone takes nothing.
+func (t *Telegram) unbutton(ctx context.Context, messageID int64, all bool) {
 	ctx, cancel := context.WithTimeout(ctx, sayTimeout)
 	defer cancel()
-	params := map[string]any{"chat_id": t.Bot.ChatID, "message_id": messageID, "reply_markup": map[string]any{"inline_keyboard": [][]any{}}}
-	if err := t.Bot.Call(ctx, "editMessageReplyMarkup", params, nil); err != nil {
+	if err := t.Bot.DropButtons(ctx, messageID, all); err != nil && !errors.Is(err, notify.ErrRewritten) {
 		t.logf("telegram replies: %v", err)
 	}
+}
+
+// What the question of Input says, and what the reply field shows while it
+// is empty.
+const (
+	askForText  = "✏️ Reply to this message with your text for <b>%s</b>. It is typed in whole, and Enter is pressed."
+	askingField = "Text for %s"
+	asksNow     = "It asks something now. See the new message."
+)
+
+// tapInput asks for the text to send an agent, for a tap on Input. The
+// person's app opens its reply field on the question, and what they write
+// there is a reply like any other, see handle: nothing waits for it, and no
+// message that is not a reply reaches an agent.
+//
+// An agent that asks something gets no such question. Text typed into a
+// prompt with choices may press one of them, so it is shown what it asks.
+func (t *Telegram) tapInput(ctx context.Context, c *callback, s seen) {
+	note := c.Message.MessageID
+	if s.waits() {
+		t.answerTap(ctx, c, asksNow)
+		t.again(ctx, note, s.agent.Key())
+		return
+	}
+	name := label(s.agent)
+	sctx, cancel := context.WithTimeout(ctx, sayTimeout)
+	defer cancel()
+	id, err := t.Bot.Ask(sctx, fmt.Sprintf(askForText, html.EscapeString(name)), note, fmt.Sprintf(askingField, name))
+	if err != nil {
+		t.logf("telegram replies: %v", err)
+		t.answerTap(ctx, c, "Couldn't ask for your text. Reply to the message instead.")
+		return
+	}
+	t.Remember(id, s.agent.Key())
+	t.answerTap(ctx, c, "")
 }
 
 // read returns the agent's screen, tall enough to show a prompt.
@@ -810,7 +852,7 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	s, ok := t.find(key)
 	if !ok {
 		t.answerTap(ctx, c, "That agent is gone.")
-		t.dropButtons(ctx, note)
+		t.unbutton(ctx, note, true)
 		return
 	}
 	switch {
@@ -819,6 +861,8 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		t.show(ctx, note, s)
 	case !t.Bot.Answers(s.agent.Address):
 		t.answerTap(ctx, c, notify.RepliesOff(s.agent.Address))
+	case c.Data == notify.DataInput:
+		t.tapInput(ctx, c, s)
 	case strings.HasPrefix(c.Data, "key:"):
 		t.tapKey(ctx, c, s, strings.TrimPrefix(c.Data, "key:"))
 	default:

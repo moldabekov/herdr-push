@@ -375,7 +375,7 @@ func (t *Telegram) Text(m Message, reply bool) string {
 // The line under a notification that says how to answer it.
 const (
 	hintPrompt = "Tap a choice or reply with its number · /type your text · /keys esc · /read"
-	hintOther  = "Reply to send it a message · /keys esc · /read"
+	hintOther  = "Tap Input or reply to send it a message · /keys esc · /read"
 )
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
@@ -396,6 +396,21 @@ func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int
 	return t.sendPlain(ctx, plain{text: text, replyTo: replyTo, thread: t.place(Message{}, replyTo), rows: rows})
 }
 
+// placeholderMax is how many characters Telegram takes for the words an
+// empty reply field shows.
+const placeholderMax = 64
+
+// Ask posts HTML text that asks the person to write. Their app opens its
+// reply field on that message, with the placeholder in it while it is
+// empty: what they write next is a reply to it. Nothing here waits for
+// that reply, and nothing is remembered of the question but the message.
+func (t *Telegram) Ask(ctx context.Context, text string, replyTo int64, placeholder string) (int64, error) {
+	return t.sendPlain(ctx, plain{
+		text: text, replyTo: replyTo, thread: t.place(Message{}, replyTo),
+		asks: true, placeholder: cut(placeholder, placeholderMax-len([]rune(ellipsis))),
+	})
+}
+
 // plain is a message in HTML text.
 type plain struct {
 	text    string
@@ -403,6 +418,23 @@ type plain struct {
 	thread  int64 // the topic it goes into; mainThread for none
 	rows    [][]Button
 	silent  bool // posted without a sound
+	// asks opens the reply field of the person, with placeholder in it.
+	// Such a message has no buttons: Telegram takes one or the other.
+	asks        bool
+	placeholder string
+}
+
+// markup returns what stands under the message, or nil.
+func (p plain) markup() map[string]any {
+	switch {
+	case p.asks && p.placeholder != "":
+		return map[string]any{"force_reply": true, "input_field_placeholder": p.placeholder}
+	case p.asks:
+		return map[string]any{"force_reply": true}
+	case len(p.rows) > 0:
+		return map[string]any{"inline_keyboard": p.rows}
+	}
+	return nil
 }
 
 // sendPlain posts a plain message and returns its id.
@@ -411,8 +443,8 @@ func (t *Telegram) sendPlain(ctx context.Context, p plain) (int64, error) {
 	if p.replyTo != 0 {
 		params["reply_parameters"] = map[string]any{"message_id": p.replyTo, "allow_sending_without_reply": true}
 	}
-	if len(p.rows) > 0 {
-		params["reply_markup"] = map[string]any{"inline_keyboard": p.rows}
+	if markup := p.markup(); markup != nil {
+		params["reply_markup"] = markup
 	}
 	if p.silent {
 		params["disable_notification"] = true
@@ -447,6 +479,28 @@ func PromptLines(configured int) int {
 		return 0
 	}
 	return max(configured, MinPromptLines)
+}
+
+// DataInput is what a tap on Input sends back.
+const DataInput = "input"
+
+// InputRow is the buttons of a message about an agent that takes text: one,
+// which asks the person for the text to send it.
+func InputRow() [][]Button { return [][]Button{{{Text: "✏️ Input", Data: DataInput}}} }
+
+// rowsOf returns the buttons of a notification, when a reply may act on its
+// agent: the choices of a prompt, and Input under every other message.
+//
+// A prompt has no Input. Text that is typed into a prompt with choices may
+// press one of them, so there it stays a command, /type.
+func rowsOf(m Message, answers bool) [][]Button {
+	switch {
+	case !answers || m.Event == "test":
+		return nil
+	case m.Event == "blocked":
+		return Buttons(m)
+	}
+	return InputRow()
 }
 
 // Buttons for a blocked agent: one per numbered option read from its screen,
@@ -578,10 +632,7 @@ func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
 // postPlain sends a notification in the plain layout: HTML text with the
 // screen as it is. A finished turn arrives without a sound.
 func (t *Telegram) postPlain(ctx context.Context, m Message, answers bool, replyTo int64) (Sent, error) {
-	var rows [][]Button
-	if answers && m.Event == "blocked" {
-		rows = Buttons(m)
-	}
+	rows := rowsOf(m, answers)
 	text := t.Text(m, answers)
 	if t.ReplyHint && !answers && m.Event != "test" {
 		// Without this line, a message with no buttons looks like a bug.

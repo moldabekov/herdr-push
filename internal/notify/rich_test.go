@@ -232,8 +232,8 @@ func TestAFinishedTurnArrivesSilentlyWithWhatWasSaid(t *testing.T) {
 		"<p>package main</p>",
 		`<details><summary>Full screen</summary>`,
 	)
-	if !l.Silent || len(l.Rows) != 0 || len(l.Photo) == 0 {
-		t.Errorf("silent %v, %d rows, photo of %d bytes; want silent, no buttons, a picture", l.Silent, len(l.Rows), len(l.Photo))
+	if !l.Silent || len(l.Rows) != 1 || l.Rows[0][0].Data != DataInput || len(l.Photo) == 0 {
+		t.Errorf("silent %v, rows %+v, photo of %d bytes; want silent, Input alone, a picture", l.Silent, l.Rows, len(l.Photo))
 	}
 	if strings.Count(page(l), "<li>") != 2 {
 		t.Errorf("want a list of two items:\n%s", page(l))

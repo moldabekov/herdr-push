@@ -257,8 +257,8 @@ func TestBlockedTelegramMessagesGetButtons(t *testing.T) {
 	if len(kb) != 3 || kb[0][0].Data != "key:1" || kb[1][0].Text != "2 · No" || kb[2][0].Data != "key:esc" || kb[2][1].Data != "read" {
 		t.Errorf("keyboard = %+v", kb)
 	}
-	if strings.Contains(string((*got)[1].body), "inline_keyboard") {
-		t.Error("a done message must not get buttons")
+	if kb := keyboard(t, got, 1); len(kb) != 1 || len(kb[0]) != 1 || kb[0][0].Data != DataInput {
+		t.Errorf("a done message has the buttons %+v, want Input alone", kb)
 	}
 	// Without replies there is nothing to press.
 	tg.ReplyHint = false
@@ -341,7 +341,7 @@ func TestTheHintSaysHowToAnswerWhatTheAgentDoes(t *testing.T) {
 	tg := &Telegram{}
 	done := blocked
 	done.Event = "done"
-	if got := tg.Text(done, true); !strings.Contains(got, "Reply to send it a message") || strings.Contains(got, "/type") {
+	if got := tg.Text(done, true); !strings.Contains(got, "Tap Input or reply to send it a message") || strings.Contains(got, "/type") {
 		t.Errorf("a done message's hint: %q", got)
 	}
 	if got := tg.Text(blocked, false); strings.Contains(got, "<i>") {

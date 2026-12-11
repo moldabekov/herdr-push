@@ -106,6 +106,8 @@ type fakeBot struct {
 	// failEdit refuses every change of a message's text.
 	noRich, failEdit bool
 	onEdit           func() // runs when a message's text is changed
+	// noAsk refuses every message that asks the person to write.
+	noAsk bool
 }
 
 type call struct {
@@ -156,6 +158,11 @@ func (b *fakeBot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after %d","parameters":{"retry_after":%d}}`, b.busy, b.busy)
 			b.busy, b.refused = 0, b.refused+1
+			return
+		}
+		if markup, _ := params["reply_markup"].(map[string]any); b.noAsk && markup["force_reply"] == true {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: no"}`)
 			return
 		}
 		b.said = append(b.said, params)
@@ -711,8 +718,8 @@ func TestReadOfAnAgentThatDoesNotWaitIsOnlyALook(t *testing.T) {
 	g.backend.show("Compiling <main>...")
 	g.do(msg(1, 123, "/read", note))
 	want := "<b>👀 api / 1 (t7) · claude-code</b>\nFix tests\n<pre>Compiling &lt;main&gt;...</pre>"
-	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != "" {
-		t.Errorf("Read sent %q with buttons %q", text, g.bot.buttons())
+	if text := g.bot.lastText(); !strings.HasPrefix(text, want) || g.bot.buttons() != notify.DataInput {
+		t.Errorf("Read sent %q with buttons %q, want Input alone", text, g.bot.buttons())
 	}
 }
 
@@ -1345,5 +1352,160 @@ func TestAChatWithoutTopicsLogsNothingAboutThem(t *testing.T) {
 	g.do(inTopic(msg(1, 123, "/agents", 0), 78), msg(2, 123, "/agents", 0))
 	if log := g.log(); strings.Contains(log, "the first message") {
 		t.Errorf("logged about topics without the topics layout: %q", log)
+	}
+}
+
+// finishes ends the turn of the agent t7 and returns the id of the message
+// that tells of it.
+func (g *rig) finishes() int64 {
+	g.t.Helper()
+	before := g.bot.lastID()
+	id := g.becomes("idle")
+	if id == before {
+		g.t.Fatal("the finished turn was not announced")
+	}
+	return id
+}
+
+// asksToWrite reports whether a sent message opens the reply field of the
+// person, and which message it answers.
+func asksToWrite(sent map[string]any) (bool, float64) {
+	markup, _ := sent["reply_markup"].(map[string]any)
+	answers, _ := sent["reply_parameters"].(map[string]any)
+	id, _ := answers["message_id"].(float64)
+	return markup["force_reply"] == true, id
+}
+
+// /keys presses keys, and a word after it is the name of one. So text for an
+// agent has a button of its own: it asks, and the reply is sent whole.
+func TestATapOnInputAsksForTheTextAndTheReplyIsSentWhole(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	if got := g.bot.buttons(); got != notify.DataInput {
+		t.Fatalf("the finished turn has the buttons %q, want %q", got, notify.DataInput)
+	}
+	g.do(tap(1, 123, notify.DataInput, told))
+	question := g.bot.last()
+	if asks, to := asksToWrite(question); !asks || to != float64(told) || !strings.Contains(shown(question), "api / 1 (t7) · claude-code") {
+		t.Fatalf("after the tap the bot sent %v, want a question for the text that answers message %d", question, told)
+	}
+	if a := g.bot.answers(); len(a) != 1 || a[0] != "" {
+		t.Errorf("the tap was answered %q, want no toast", a)
+	}
+	g.do(msg(2, 123, "run the tests, then commit", g.bot.lastID()))
+	if sends, keys := g.backend.typed(); sends != "t7: run the tests, then commit" || keys != "" {
+		t.Errorf("sends = %q, keys = %q; want the text whole, not forced, and no key", sends, keys)
+	}
+}
+
+func TestATapOnInputWhileTheAgentAsksShowsWhatItAsks(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	g.asks(askRm)
+	g.do(tap(1, 123, notify.DataInput, told))
+	if a := g.bot.answers(); len(a) != 1 || !strings.Contains(a[0], "It asks something now") {
+		t.Errorf("the tap was answered %q", a)
+	}
+	if asks, _ := asksToWrite(g.bot.last()); asks || !strings.Contains(g.bot.buttons(), "key:1") {
+		t.Errorf("the bot sent %v, want the prompt with its choices and no question for text", g.bot.last())
+	}
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Errorf("sends = %q, keys = %q; want nothing typed", sends, keys)
+	}
+}
+
+// The question of Input stays in the chat. An agent that asks something by
+// the time it is answered gets neither the text nor a number from it.
+func TestAReplyToTheQuestionOfInputIsNotTypedIntoAPrompt(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	g.do(tap(1, 123, notify.DataInput, told))
+	question := g.bot.lastID()
+	g.asks(askRm)
+	g.do(msg(2, 123, "delete everything", question), msg(3, 123, "1", question), msg(4, 123, "/type yes", question))
+	if sends, keys := g.backend.typed(); sends != "" || keys != "" {
+		t.Errorf("sends = %q, keys = %q; want nothing typed into the prompt", sends, keys)
+	}
+	if said := strings.Join(g.bot.texts(), "\n"); strings.Count(said, "Nothing was typed") != 3 {
+		t.Errorf("want each of the three replies told that nothing was typed:\n%s", said)
+	}
+}
+
+func TestInputDoesNothingForAMachineWhereRepliesAreOff(t *testing.T) {
+	g := newRig(t)
+	far := herdr.Agent{Source: "core", Address: "prod/t3", App: "claude-code", Where: "ops / 1", State: "blocked"}
+	g.backend.show(askLs)
+	g.sees(far)
+	far.State = "idle"
+	told := g.sees(far)
+	if got := g.bot.buttons(); got != "" {
+		t.Fatalf("a message about that machine has the buttons %q", got)
+	}
+	g.do(tap(1, 123, notify.DataInput, told)) // as from a message of before the setting changed
+	if a := g.bot.answers(); len(a) != 1 || a[0] != notify.RepliesOff("prod/t3") {
+		t.Errorf("the tap was answered %q", a)
+	}
+	if g.bot.lastID() != told {
+		t.Errorf("the bot sent %v, want nothing", g.bot.last())
+	}
+}
+
+func TestWhenTheQuestionOfInputCannotBeSentTheTapSaysSo(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	g.bot.mu.Lock()
+	g.bot.noAsk = true
+	g.bot.mu.Unlock()
+	g.do(tap(1, 123, notify.DataInput, told))
+	if a := g.bot.answers(); len(a) != 1 || !strings.Contains(a[0], "Couldn't ask for your text") {
+		t.Errorf("the tap was answered %q", a)
+	}
+}
+
+// In the rich layout the finished turn is written into the message that
+// asked. That message then has Input, and a late tap on one of the choices
+// it had must not take Input away.
+func TestAFinishedTurnWrittenIntoItsPromptKeepsInput(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	if id := g.becomes("idle"); id != note {
+		t.Fatalf("the finished turn came as message %d, want it written into %d", id, note)
+	}
+	g.r.bg.Wait() // the prompt is retired by now, and that may have taken its buttons before the turn was written
+	before := len(g.bot.dropped())
+	g.do(tap(1, 123, "key:1", note))
+	if a := g.bot.answers(); len(a) != 1 || a[0] != "It isn't waiting for an answer any more." {
+		t.Errorf("the late tap was answered %q", a)
+	}
+	if dropped := g.bot.dropped(); len(dropped) != before {
+		t.Errorf("the buttons of %v were taken away, want Input left on the finished turn", dropped[before:])
+	}
+	g.do(tap(2, 123, notify.DataInput, note))
+	if asks, to := asksToWrite(g.bot.last()); !asks || to != float64(note) {
+		t.Errorf("after the tap on Input the bot sent %v", g.bot.last())
+	}
+}
+
+// An agent that is gone takes no text, so Input goes too: also from a
+// message that shows a finished turn.
+func TestTheButtonsOfAMessageWhoseAgentIsGoneAllGo(t *testing.T) {
+	g := newRichRig(t)
+	note := g.asks(askLs)
+	if id := g.becomes("idle"); id != note {
+		t.Fatalf("the finished turn came as message %d, want it written into %d", id, note)
+	}
+	g.r.bg.Wait()
+	before := len(g.bot.dropped())
+	g.r.Backends = nil // nothing reaches the agent any more
+	g.do(tap(1, 123, notify.DataInput, note))
+	if a := g.bot.answers(); len(a) != 1 || a[0] != "That agent is gone." {
+		t.Errorf("the tap was answered %q", a)
+	}
+	if dropped := g.bot.dropped(); len(dropped) != before+1 || dropped[before] != note {
+		t.Errorf("the buttons of %v were taken away, want those of message %d", dropped[before:], note)
 	}
 }

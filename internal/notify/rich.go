@@ -89,9 +89,7 @@ func (t *Telegram) Layout(m Message, answers bool) Layout {
 	l.picture, l.Photo = t.richPicture(v, !v.Known || asks && len(p.Options) == 0)
 	l.footer = t.richFooter(m, answers)
 	l.Body = richDetail(m, shown) + richSaid(v) + richBody(v) + l.picture + question + l.footer
-	if answers && asks {
-		l.Rows = Buttons(m)
-	}
+	l.Rows = rowsOf(m, answers)
 	return l
 }
 
