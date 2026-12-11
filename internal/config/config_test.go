@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -247,5 +248,65 @@ func TestTheSampleSaysWhatTelegramGetsOfAScreen(t *testing.T) {
 		if !strings.Contains(Sample, words) {
 			t.Errorf("the sample config does not mention %q", words)
 		}
+	}
+}
+
+// A telegram service with topics.
+const topicsService = "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nreply = true\nlayout = \"topics\"\n"
+
+// start lists the commands a person may start in a shell from its topic.
+// Left out, there are none: nothing is typed into a shell.
+func TestStartListsTheCommandsThatStartAnAgent(t *testing.T) {
+	c, err := Load(write(t, topicsService+"start = [\"claude\", \"codex --full-auto\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"claude", "codex --full-auto"}
+	if got := c.Notify[0].Start; !slices.Equal(got, want) {
+		t.Errorf("Start = %q, want %q", got, want)
+	}
+	if bot := c.Notify[0].Notifier().(*notify.Telegram); !slices.Equal(bot.Start, want) {
+		t.Errorf("the bot starts %q, want %q", bot.Start, want)
+	}
+	if c, err = Load(write(t, topicsService)); err != nil {
+		t.Fatal(err)
+	}
+	if bot := c.Notify[0].Notifier().(*notify.Telegram); len(c.Notify[0].Start) != 0 || len(bot.Start) != 0 {
+		t.Errorf("without start the service starts %q and the bot %q, want nothing", c.Notify[0].Start, bot.Start)
+	}
+}
+
+// A command is typed into a shell as it stands, and travels to Telegram and
+// back in a button. So it is one line, and short enough for a button.
+func TestStartMistakesAreRejected(t *testing.T) {
+	longest := strings.Repeat("a", notify.MaxStart)
+	if _, err := Load(write(t, topicsService+"start = [\""+longest+"\"]\n")); err != nil {
+		t.Errorf("a command of %d bytes: %v", notify.MaxStart, err)
+	}
+	nine := "start = [\"a1\", \"a2\", \"a3\", \"a4\", \"a5\", \"a6\", \"a7\", \"a8\", \"a9\"]\n"
+	telegram := "[[notify]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"123\"\nreply = true\n"
+	cases := map[string]string{
+		topicsService + "start = [\"\"]\n":                                  "an entry is empty",
+		topicsService + "start = [\"claude\", \"  \"]\n":                    "an entry is empty",
+		topicsService + "start = [\"claude\\nrm -rf x\"]\n":                 "one line without control characters",
+		topicsService + "start = [\"claude\\u0007\"]\n":                     "one line without control characters",
+		topicsService + "start = [\"claude\\u001b[31m\"]\n":                 "one line without control characters",
+		topicsService + nine:                                                "at most 8",
+		topicsService + "start = [\"" + longest + "a\"]\n":                  "too long",
+		topicsService + "start = [\"claude\", \"claude\"]\n":                "listed twice",
+		telegram + "start = [\"claude\"]\n":                                 `start needs layout = "topics"`,
+		telegram + "layout = \"rich\"\nstart = [\"claude\"]\n":              `start needs layout = "topics"`,
+		"[[notify]]\ntype = \"slack\"\nurl = \"x\"\nstart = [\"claude\"]\n": `start needs layout = "topics"`,
+	}
+	for content, want := range cases {
+		if _, err := Load(write(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", content, err, want)
+		}
+	}
+}
+
+func TestTheSampleNamesStart(t *testing.T) {
+	if !strings.Contains(Sample, `# start = ["claude"]`) {
+		t.Error("the sample config does not show start")
 	}
 }
