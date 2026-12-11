@@ -19,31 +19,45 @@ const (
 )
 
 // Name is the name of a terminal's topic, e.g.
-// "⚠️ api / 1 (t7) · claude-code @mbp": what its agent tells, where it is, as
-// a notification's heading says it, what runs in it, and on which machine.
-// host names this machine. A terminal on another machine is named after that
-// one, as herdr calls it, and its address stands without it: vps/t3 reads
-// "ops / 1 (t3) · bash @vps".
+// "⚠️ api / 1 · claude-code @mbp": what its agent tells, where it is, what
+// runs in it, and on which machine. host names this machine. A terminal on
+// another machine is named after that one, as herdr calls it.
+//
+// With address the name also holds the terminal's address, as in
+// "api / 1 (t7) · zsh @mbp", without its machine. It tells apart two
+// terminals that read alike otherwise, see Twin. A terminal of which no place
+// is known has its address in the place of it.
 //
 // A name longer than Telegram takes loses the end of its place: the address,
 // the program and the machine tell terminals apart, and stay.
-func Name(t herdr.Terminal, host string) string {
+func Name(t herdr.Terminal, host string, address bool) string {
 	head := ""
 	if m := marks[t.State]; m != "" {
 		head = m + " "
 	}
-	address := t.Address
-	if machine := notify.Machine(address); machine != "" {
-		host, address = machine, strings.TrimPrefix(address, machine+"/")
+	at := t.Address
+	if machine := notify.Machine(at); machine != "" {
+		host, at = machine, strings.TrimPrefix(at, machine+"/")
+	}
+	if !address && t.Where != "" {
+		at = ""
 	}
 	tail := " · " + cmp.Or(t.App, t.Program, noProgram) + " @" + host
-	name := head + notify.Place(t.Where, address) + tail
+	name := head + notify.Place(t.Where, at) + tail
 	where := []rune(t.Where)
 	for length(name) > notify.TopicNameMax && len(where) > 0 {
 		where = where[:len(where)-1]
-		name = head + notify.Place(string(where)+cutMark, address) + tail
+		name = head + notify.Place(string(where)+cutMark, at) + tail
 	}
 	return clip(name, notify.TopicNameMax)
+}
+
+// Twin returns what the topics of two terminals share when they would read
+// alike: the name without the address and without what the agent tells. A
+// mark comes and goes, and must not change who has a twin.
+func Twin(t herdr.Terminal, host string) string {
+	t.State = ""
+	return Name(t, host, false)
 }
 
 // length counts a text as Telegram does: a character outside the basic plane

@@ -17,8 +17,8 @@ func storeIn(t *testing.T) *Store {
 func TestWhatWasSavedIsLoaded(t *testing.T) {
 	s := storeIn(t)
 	saved := []Topic{
-		{ID: "core/t8@1765000000002", Thread: 102, Name: "api / 2 (t8) · zsh @mbp"},
-		{ID: "core/t7@1765000000001", Thread: 101, Name: "⚠️ api / 1 (t7) · claude-code @mbp"},
+		{ID: "core/t8@1765000000002", Thread: 102, Name: "api / 2 · zsh @mbp"},
+		{ID: "core/t7@1765000000001", Thread: 101, Name: "⚠️ api / 1 · claude-code @mbp"},
 	}
 	before := map[string]bool{"has_topics_enabled": false, "allows_users_to_create_topics": true}
 	if err := s.Save(State{Topics: saved, Before: before}); err != nil {
