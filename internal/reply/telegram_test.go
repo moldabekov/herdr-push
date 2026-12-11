@@ -1287,3 +1287,63 @@ func TestAMessageTelegramRefusesForSendingTooMuchStillArrivesAndAnswers(t *testi
 		t.Errorf("keys = %q, want the choice pressed from the message that arrived late", keys)
 	}
 }
+
+// inTopic puts the message of an update, or the message a tap was made on,
+// into a topic.
+func inTopic(u map[string]any, thread int64) map[string]any {
+	if m, ok := u["message"].(map[string]any); ok {
+		m["message_thread_id"] = thread
+	}
+	if c, ok := u["callback_query"].(map[string]any); ok {
+		c["message"].(map[string]any)["message_thread_id"] = thread
+	}
+	return u
+}
+
+func TestAnAnswerToAMessageFromATopicGoesIntoThatTopic(t *testing.T) {
+	g := newRig(t)
+	g.do(inTopic(msg(1, 123, "/agents", 0), 78))
+	if got := g.bot.last()["message_thread_id"]; got != float64(78) {
+		t.Errorf("the answer went into thread %v, want 78", got)
+	}
+	g.do(msg(2, 123, "/agents", 0))
+	if got, has := g.bot.last()["message_thread_id"]; has {
+		t.Errorf("the answer to a message outside the topics went into thread %v", got)
+	}
+}
+
+// What the apps send from a chat with topics is known from Telegram's
+// documentation only. The log says how the first of each kind arrived.
+func TestHowTheFirstMessagesOfAChatWithTopicsArriveIsLoggedOnce(t *testing.T) {
+	g := newRig(t)
+	g.r.Bot.Threads = func(string, string) (int64, bool) { return 0, false }
+	note := g.asks(askLs)
+	made := msg(3, 123, "/agents", 9)
+	made["message"].(map[string]any)["reply_to_message"].(map[string]any)["forum_topic_created"] = map[string]any{"name": "x"}
+	g.do(
+		inTopic(made, 78),
+		inTopic(msg(4, 123, "/agents", note), 79),
+		msg(5, 123, "/agents", 0),
+		msg(6, 123, "/agents", 0),
+		inTopic(tap(7, 123, "read", note), 78),
+		inTopic(tap(8, 123, "read", note), 78),
+	)
+	log := g.log()
+	for line, want := range map[string]string{
+		"the first message from a topic":        "thread 78, in reply to the message that made the topic",
+		"the first message outside a topic":     "in reply to nothing",
+		"the first tap on a message in a topic": "thread 78",
+	} {
+		if strings.Count(log, line) != 1 || !strings.Contains(log, line+": "+want) {
+			t.Errorf("want one line %q that says %q, got:\n%s", line, want, log)
+		}
+	}
+}
+
+func TestAChatWithoutTopicsLogsNothingAboutThem(t *testing.T) {
+	g := newRig(t)
+	g.do(inTopic(msg(1, 123, "/agents", 0), 78), msg(2, 123, "/agents", 0))
+	if log := g.log(); strings.Contains(log, "the first message") {
+		t.Errorf("logged about topics without the topics layout: %q", log)
+	}
+}
