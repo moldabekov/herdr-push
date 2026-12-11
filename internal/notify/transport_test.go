@@ -406,3 +406,19 @@ func TestAnotherServiceThatDoesNotAnswerIsNotNoAnswer(t *testing.T) {
 		}
 	}
 }
+
+// An answer that breaks off halfway is an answer: Telegram took the request
+// and said so with its status. Sending that message again would show it
+// twice for certain, so this failure is not NoAnswer.
+func TestAnAnswerThatBreaksOffIsNotNoAnswer(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "500")
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_`)
+	}))
+	defer s.Close()
+	err := (&Telegram{Token: testToken, ChatID: "42", API: s.URL}).Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+	var silent *NoAnswer
+	if err == nil || errors.As(err, &silent) {
+		t.Errorf("got %v, want an error that is not NoAnswer", err)
+	}
+}
