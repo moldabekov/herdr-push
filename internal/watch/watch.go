@@ -321,9 +321,12 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 		Started: w.turnOf(a.Key()),
-		Alone:   notify.Alone(a, w.Agents()),
 	}
 	short, tall, full := w.screens(ctx, b, a, event)
+	// Decided as late as can be: at a start herdr lists the agents one by
+	// one, and the first of two that read alike is told before the second
+	// is seen. Reading the screen gives the list time to end.
+	m.Alone = notify.Alone(a, w.Agents())
 	var wg sync.WaitGroup
 	for _, t := range w.Targets {
 		if !t.Wants(event) {

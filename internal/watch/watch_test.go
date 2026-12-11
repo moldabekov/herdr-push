@@ -1169,3 +1169,68 @@ func TestANotificationSaysWhetherItsAgentIsAlone(t *testing.T) {
 		t.Errorf("Headline = %q", got)
 	}
 }
+
+// listingBackend lists two agents, the second only when the screen of the
+// first is being read: a notification is on its way while herdr still
+// lists what there is.
+type listingBackend struct {
+	fakeBackend
+	first, second herdr.Agent
+	reading       chan struct{} // closed when the first screen read begins
+	listed        chan struct{} // closed when the second agent is listed
+	once          sync.Once
+}
+
+func (l *listingBackend) Watch(ctx context.Context, obs herdr.Observer) error {
+	obs(l.first, true)
+	select {
+	case <-l.reading:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	obs(l.second, true)
+	close(l.listed)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (l *listingBackend) Read(ctx context.Context, _ string, _ int) (string, error) {
+	l.once.Do(func() { close(l.reading) })
+	select {
+	case <-l.listed:
+	case <-ctx.Done():
+	}
+	return "Allow?", nil
+}
+
+// At a start herdr lists every agent, and each that waits is told. Two
+// that read alike must both be named with their addresses, also the one
+// listed first: whether it is alone is decided as late as can be, when
+// its screen has been read.
+func TestTwinsThatWaitAtTheStartAreBothNamedWithTheirAddresses(t *testing.T) {
+	b := &listingBackend{
+		first: agent("t1", "blocked"), second: agent("t2", "blocked"),
+		reading: make(chan struct{}), listed: make(chan struct{}),
+	}
+	got := make(chan Delivery, 2)
+	w := &Watcher{
+		ScreenLines: 5,
+		Backends:    []herdr.Backend{b},
+		Targets:     []Target{{Notifier: &fakeNotifier{name: "all"}, Wants: func(string) bool { return true }}},
+		OnSent:      func(d Delivery) { got <- d },
+		Logf:        func(string, ...any) {},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go w.Run(ctx)
+	for range 2 {
+		select {
+		case d := <-got:
+			if d.Message.Alone {
+				t.Errorf("%s was told as %q, want its address: another agent reads as it does", d.Agent.Key(), d.Message.Headline())
+			}
+		case <-ctx.Done():
+			t.Fatal("two prompts were not delivered")
+		}
+	}
+}
