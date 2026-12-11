@@ -2,6 +2,7 @@
 package reply
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +27,12 @@ type Watcher interface {
 	Agents() []herdr.Agent
 }
 
+// Topics is what the reply side needs of the topics the bot keeps: the
+// terminal that lives in one. *topics.Keeper is one.
+type Topics interface {
+	TerminalOf(thread int64) (herdr.Terminal, bool)
+}
+
 // Telegram receives messages from one chat through long polling. Only that
 // chat and the people allowed in it are listened to; anything else is
 // dropped unread.
@@ -44,6 +51,9 @@ type Telegram struct {
 	// the chat is a private one: the only sender there is the person whose
 	// id is the chat id.
 	AllowedUsers []int64
+	// Topics, when set, says which terminal a topic is of. Then /read works
+	// in a topic without a reply. Nothing is typed or pressed by it.
+	Topics Topics
 
 	mu      sync.Mutex
 	targets map[int64]string // message id -> agent key
@@ -80,6 +90,13 @@ type seen struct {
 
 // waits reports whether the agent waits for an answer.
 func (s seen) waits() bool { return s.agent.State == "blocked" }
+
+// runs reports whether an agent runs in the terminal: something there
+// reports a status. The watcher hears of every terminal, also of a plain
+// shell, and goes on hearing of one whose agent has exited. Text for an
+// agent would be a command to such a shell, so nothing is typed or pressed
+// where no agent runs.
+func (s seen) runs() bool { return s.agent.State != "" }
 
 const (
 	keepTargets = 1000
@@ -622,6 +639,7 @@ In a reply:
 /type your text — type text into what it asks, and press Enter
 /keys esc · /keys down enter · /keys ctrl+c — press keys
 /read — show its screen now, as 📄 Read does
+In a topic, /read needs no reply: it shows the terminal of the topic.
 Anywhere:
 /agents — list agents and their state
 Only the newest message that shows what an agent asks can answer it, once. /read gives a new one.`
@@ -629,6 +647,14 @@ Only the newest message that shows what an agent asks can answer it, once. /read
 const (
 	notATyping = "It waits for an answer, so your text was not typed into it. Tap a choice or reply with its number. To type into what it asks, reply /type your text."
 	screensOff = "Screens are not sent (screen_lines = 0)."
+	// About a terminal in which no agent runs, and a topic without one.
+	noAgent     = "No agent runs in that terminal, so nothing was typed or pressed. /read shows its screen."
+	noAgentTap  = "No agent runs there any more."
+	noTerminal  = "No terminal is known for this topic. If herdr-push has just started, try again in a moment."
+	terminalOff = "No agent runs in that terminal, and its screen is shown only where replies are on."
+	// noProgram names a terminal of which nothing is known to run.
+	noProgram  = "terminal"
+	unknownTap = "I don't know which agent this was about any more."
 )
 
 // answerTap closes the spinner on the tapped button, with a short toast.
@@ -742,6 +768,10 @@ const changedMeanwhile = "It changed while this was read. Reply /read again to a
 // What the message's choices are read from is what a notification's are:
 // the end of the screen, as tall as stillAsks reads it.
 func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
+	if !s.runs() {
+		t.showTerminal(ctx, replyTo, asTerminal(s.agent))
+		return
+	}
 	if t.ScreenLines <= 0 {
 		t.showUnseen(ctx, replyTo, s)
 		return
@@ -784,6 +814,56 @@ func (t *Telegram) show(ctx context.Context, replyTo int64, s seen) {
 	// not look as if it could.
 	if older != 0 && older != id && t.armed(a.Key()) == id {
 		t.retire(ctx, older, newerBelow)
+	}
+}
+
+// asTerminal returns the terminal the watcher tells of as an agent, as far
+// as that says: what runs in front of it is not known this way.
+func asTerminal(a herdr.Agent) herdr.Terminal {
+	return herdr.Terminal{Source: a.Source, Address: a.Address, Where: a.Where}
+}
+
+// showTerminal sends the screen of a terminal in which no agent runs. The
+// message answers nothing: it is remembered for no agent, and its only
+// button reads the screen again.
+//
+// The screen of an agent goes where its notifications go already. This one
+// goes nowhere unasked, so it is shown only for the machines replies are on
+// for, and not at all with screens off.
+func (t *Telegram) showTerminal(ctx context.Context, replyTo int64, term herdr.Terminal) {
+	b, followed := t.Backends[term.Source]
+	switch {
+	case t.ScreenLines <= 0:
+		t.say(ctx, replyTo, screensOff)
+		return
+	case !t.Bot.Answers(term.Address):
+		t.say(ctx, replyTo, terminalOff+"\n"+html.EscapeString(notify.RepliesOff(term.Address)))
+		return
+	case !followed:
+		t.say(ctx, replyTo, "Couldn't read it: herdr-push does not follow "+html.EscapeString(term.Source)+".")
+		return
+	}
+	s := seen{backend: b, agent: herdr.Agent{Source: term.Source, Address: term.Address, Where: term.Where, App: cmp.Or(term.Program, noProgram)}}
+	full, err := t.whole(ctx, s)
+	if err != nil {
+		t.say(ctx, replyTo, "Couldn't read it: "+html.EscapeString(err.Error()))
+		return
+	}
+	a := s.agent
+	screen := notify.PromptScreen(a.App, full, notify.PromptLines(t.ScreenLines))
+	if strings.TrimSpace(screen) == "" {
+		t.say(ctx, replyTo, look(screen, t.ScreenLines))
+		return
+	}
+	m := notify.Message{
+		Event: notify.EventTerminal, Source: a.Source, Address: a.Address, App: a.App, Where: a.Where,
+		Screen: screen, Alone: notify.Alone(a, t.Watcher.Agents()),
+	}
+	if t.Bot.Full() {
+		m.Full = full
+	}
+	if _, _, ok := t.post(ctx, replyTo, m); ok {
+		t.logf("telegram: showed the screen of %s, a terminal without an agent", term.Key())
 	}
 }
 
@@ -874,7 +954,7 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	note := c.Message.MessageID
 	key, ok := t.target(note)
 	if !ok {
-		t.answerTap(ctx, c, "I don't know which agent this was about any more.")
+		t.tapUnknown(ctx, c)
 		return
 	}
 	s, ok := t.find(key)
@@ -884,6 +964,9 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		return
 	}
 	switch {
+	case !s.runs() && c.Data != notify.DataRead:
+		t.answerTap(ctx, c, noAgentTap)
+		t.unbutton(ctx, note, true)
 	case c.Data == notify.DataRead:
 		t.answerTap(ctx, c, "")
 		t.show(ctx, note, s)
@@ -896,6 +979,93 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 	default:
 		t.answerTap(ctx, c, "Unknown button.")
 	}
+}
+
+// terminalOf returns the terminal of a topic, when the bot keeps topics and
+// one lives there.
+func (t *Telegram) terminalOf(thread int64) (herdr.Terminal, bool) {
+	if t.Topics == nil || thread == 0 {
+		return herdr.Terminal{}, false
+	}
+	return t.Topics.TerminalOf(thread)
+}
+
+// tapUnknown answers a tap on a message the bot does not remember, such as
+// one from before it was started. In a topic, Read still shows the terminal
+// of the topic. Nothing else finds its way by the topic: a key is pressed,
+// and text is asked for, only from a message that is known to be about the
+// agent.
+func (t *Telegram) tapUnknown(ctx context.Context, c *callback) {
+	term, ok := t.terminalOf(c.Message.Thread)
+	if !ok || c.Data != notify.DataRead {
+		t.answerTap(ctx, c, unknownTap)
+		return
+	}
+	t.answerTap(ctx, c, "")
+	t.showOf(ctx, c.Message.MessageID, term)
+}
+
+// showOf shows the screen of a terminal: as the agent's when one runs
+// there, else as the screen of a terminal without one.
+func (t *Telegram) showOf(ctx context.Context, replyTo int64, term herdr.Terminal) {
+	if s, ok := t.find(term.Key()); ok && s.runs() {
+		t.show(ctx, replyTo, s)
+		return
+	}
+	t.showTerminal(ctx, replyTo, term)
+}
+
+// byTopic handles a message in a topic that answers no message the bot
+// remembers, and reports whether it did. The topic says which terminal the
+// message is about, and that is enough for looking: /read shows its screen.
+//
+// It is not enough for typing. Text for an agent still takes a reply, which
+// the caller asks for. In the topic of a terminal without an agent, text is
+// refused here: to a shell it would be a command.
+func (t *Telegram) byTopic(ctx context.Context, m *message, cmd string) bool {
+	if t.Topics == nil || m.Thread == 0 || t.knows(m) {
+		return false
+	}
+	term, ok := t.terminalOf(m.Thread)
+	switch {
+	case !ok && cmd == "/read":
+		t.say(ctx, m.MessageID, noTerminal)
+	case !ok:
+		return false
+	case cmd == "/read":
+		t.showOf(ctx, m.MessageID, term)
+	case t.agentIn(term):
+		return false
+	default:
+		t.say(ctx, m.MessageID, noAgent)
+	}
+	return true
+}
+
+// agentIn reports whether an agent runs in a terminal.
+func (t *Telegram) agentIn(term herdr.Terminal) bool {
+	s, ok := t.find(term.Key())
+	return ok && s.runs()
+}
+
+// repliedTo returns the message a message answers, and nil when it answers
+// none. The message with which Telegram made a topic is none: some apps
+// send what is written in a topic as a reply to it.
+func repliedTo(m *message) *message {
+	if r := m.ReplyToMessage; r != nil && r.TopicCreated == nil {
+		return r
+	}
+	return nil
+}
+
+// knows reports whether a message answers one the bot remembers.
+func (t *Telegram) knows(m *message) bool {
+	r := repliedTo(m)
+	if r == nil {
+		return false
+	}
+	_, ok := t.target(r.MessageID)
+	return ok
 }
 
 // press claims a message for a tap and presses its key. what says, for a
@@ -991,14 +1161,28 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 		t.say(ctx, m.MessageID, t.list())
 		return
 	}
+	if t.byTopic(ctx, m, cmd) {
+		return
+	}
 	r, ok := t.answered(ctx, m)
 	if !ok {
 		return
 	}
+	t.act(ctx, r, cmd, arg, text)
+}
+
+// act does what a reply to a message about an agent asks for.
+func (t *Telegram) act(ctx context.Context, r answer, cmd, arg, text string) {
 	s := r.s
 	// Looking is allowed for every agent a notification came from. Acting
-	// is not: a reply acts only on the machines that are listed.
-	if cmd != "/read" && !t.Bot.Answers(s.agent.Address) {
+	// is not: a reply acts only where an agent runs, and only on the
+	// machines that are listed.
+	switch {
+	case cmd == "/read":
+	case !s.runs():
+		t.say(ctx, r.id, noAgent)
+		return
+	case !t.Bot.Answers(s.agent.Address):
 		t.say(ctx, r.id, html.EscapeString(notify.RepliesOff(s.agent.Address)))
 		return
 	}
@@ -1017,11 +1201,12 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 // answered finds the agent a message answers, by the message it replies
 // to. It tells the person when there is none.
 func (t *Telegram) answered(ctx context.Context, m *message) (answer, bool) {
-	if m.ReplyToMessage == nil {
+	note := repliedTo(m)
+	if note == nil {
 		t.say(ctx, m.MessageID, "Reply to a notification to answer that agent. /help shows what else works.")
 		return answer{}, false
 	}
-	key, ok := t.target(m.ReplyToMessage.MessageID)
+	key, ok := t.target(note.MessageID)
 	if !ok {
 		t.say(ctx, m.MessageID, "I don't know which agent that message was about (it may be older than this herdr-push run). Reply to a newer notification.")
 		return answer{}, false
@@ -1031,7 +1216,7 @@ func (t *Telegram) answered(ctx context.Context, m *message) (answer, bool) {
 		t.say(ctx, m.MessageID, "That agent is gone.")
 		return answer{}, false
 	}
-	return answer{id: m.MessageID, note: m.ReplyToMessage.MessageID, s: s}, true
+	return answer{id: m.MessageID, note: note.MessageID, s: s}, true
 }
 
 // refused tells the person why a reply did nothing, when err says it did

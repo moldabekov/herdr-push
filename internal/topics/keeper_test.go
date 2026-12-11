@@ -1166,3 +1166,58 @@ func TestClearSaysWhyAStateFileCannotBeUsed(t *testing.T) {
 		t.Errorf("Clear = %v, want an error that names the file", err)
 	}
 }
+
+// A topic names its terminal: what is asked in a topic is asked of the
+// terminal that lives there now, as herdr last told of it.
+func TestATopicNamesItsTerminal(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
+	g.allDue()
+	got, ok := g.k.TerminalOf(102)
+	if !ok || got.ID() != "core/t8@2" || got.Where != "api / 2" {
+		t.Errorf("topic 102 names %+v, %v; want the terminal core/t8@2", got, ok)
+	}
+	claude := tab("t8", 2, "api / 2")
+	claude.App, claude.State, claude.OwnFront = "claude-code", "working", false
+	g.k.Seen(claude)
+	if got, ok := g.k.TerminalOf(102); !ok || got.App != "claude-code" {
+		t.Errorf("topic 102 names %+v, %v; want the terminal as it was last seen", got, ok)
+	}
+	if got, ok := g.k.TerminalOf(999); ok {
+		t.Errorf("a topic nobody made names %+v", got)
+	}
+	if got, ok := g.k.TerminalOf(0); ok {
+		t.Errorf("the chat outside the topics names %+v", got)
+	}
+}
+
+// A terminal that has ended is asked nothing more, though its topic is
+// still there until Telegram has deleted it.
+func TestATopicOfATerminalThatEndedNamesNone(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1")})
+	g.allDue()
+	g.k.Ended("core", "t7")
+	if got, ok := g.k.TerminalOf(101); ok {
+		t.Errorf("the topic of an ended terminal names %+v", got)
+	}
+}
+
+// A topic from an earlier run names no terminal before herdr has told of
+// it: what the store holds is an address, and who lives there now is not
+// known yet.
+func TestATopicFromTheStoreNamesNoTerminalBeforeItIsSeen(t *testing.T) {
+	g := newRig(t, Topic{ID: "core/t7@1", Thread: 55, Name: "api / 1 · zsh @mbp"})
+	if got, ok := g.k.TerminalOf(55); ok {
+		t.Errorf("a topic names %+v before its terminal was seen", got)
+	}
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	if got, ok := g.k.TerminalOf(55); !ok || got.ID() != "core/t7@1" {
+		t.Errorf("topic 55 names %+v, %v; want core/t7@1 once it was seen", got, ok)
+	}
+	// Another terminal has the address now: the topic is the old one's.
+	g.k.Seen(tab("t7", 9, "api / 1"))
+	if got, ok := g.k.TerminalOf(55); ok {
+		t.Errorf("the topic of a terminal whose address went to another names %+v", got)
+	}
+}

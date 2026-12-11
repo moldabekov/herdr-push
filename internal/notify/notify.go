@@ -57,6 +57,10 @@ type Message struct {
 	Rev uint64 `json:"-"`
 }
 
+// EventTerminal is the event of a message that shows the screen of a
+// terminal in which no agent runs. Nothing sends one unasked.
+const EventTerminal = "terminal"
+
 // Place names where an agent runs: its space and tab, then what tells it
 // apart there, in brackets: an address, or a machine. What that is, the
 // caller decides, see Subject.
@@ -87,6 +91,8 @@ func (m Message) Headline() string {
 		return "🔔 herdr-push test"
 	case "look":
 		return fmt.Sprintf("👀 %s", who)
+	case EventTerminal:
+		return fmt.Sprintf("🖥 %s", who)
 	default:
 		return fmt.Sprintf("✅ %s is done", who)
 	}
@@ -390,6 +396,8 @@ func (t *Telegram) Text(m Message, reply bool) string {
 		b.WriteString("\n<pre>" + html.EscapeString(keepTail(m.Screen, 3000)) + "</pre>")
 	}
 	switch {
+	case m.Event == EventTerminal:
+		b.WriteString("\n<i>" + hintTerminal + "</i>")
 	case !reply || m.Event == "test":
 	case m.Event == "blocked":
 		b.WriteString("\n<i>" + hintPrompt + "</i>")
@@ -403,6 +411,8 @@ func (t *Telegram) Text(m Message, reply bool) string {
 const (
 	hintPrompt = "Tap a choice or reply with its number · /type your text · /keys esc · /read"
 	hintOther  = "Tap Input or reply to send it a message · /keys esc · /read"
+	// Under the screen of a terminal in which no agent runs.
+	hintTerminal = "No agent runs here, so nothing is typed into it · /read"
 )
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
@@ -529,6 +539,17 @@ func takesText(m Message) [][]Button {
 	return [][]Button{row}
 }
 
+// terminalRows is the buttons under the screen of a terminal in which no
+// agent runs: Read, which shows the screen again. Nothing is typed into
+// such a terminal, so there is no Input. Looking is not acting, so Read is
+// there also where replies are off.
+func terminalRows(m Message) [][]Button {
+	if m.Screen == "" {
+		return nil
+	}
+	return [][]Button{{readButton()}}
+}
+
 // rowsOf returns the buttons of a notification, when a reply may act on its
 // agent: the choices of a prompt, and Input under every other message.
 //
@@ -536,6 +557,8 @@ func takesText(m Message) [][]Button {
 // press one of them, so there it stays a command, /type.
 func rowsOf(m Message, answers bool) [][]Button {
 	switch {
+	case m.Event == EventTerminal:
+		return terminalRows(m)
 	case !answers || m.Event == "test":
 		return nil
 	case m.Event == "blocked":
@@ -675,7 +698,7 @@ func (t *Telegram) Send(ctx context.Context, m Message) (Sent, error) {
 func (t *Telegram) postPlain(ctx context.Context, m Message, answers bool, replyTo int64) (Sent, error) {
 	rows := rowsOf(m, answers)
 	text := t.Text(m, answers)
-	if t.ReplyHint && !answers && m.Event != "test" {
+	if t.ReplyHint && !answers && m.Event != "test" && m.Event != EventTerminal {
 		// Without this line, a message with no buttons looks like a bug.
 		text += "\n<i>" + html.EscapeString(RepliesOff(m.Address)) + "</i>"
 	}

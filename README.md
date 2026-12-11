@@ -238,6 +238,8 @@ In a reply:
 - `/keys esc`, `/keys down enter` or `/keys ctrl+c` press keys. Each word is the name of one key. For text, use Input or a plain reply.
 - `/read` shows the agent's screen now, in the same layout as a notification. You can reply to that message as to a notification.
 
+**Nothing is typed where no agent runs.** An agent that exits leaves its terminal behind, with a shell in it, and to a shell your text would be a command. So a reply to what that agent told before types nothing and presses nothing, Input asks for nothing, and the bot says that no agent runs there. `/read` and Read still show the terminal, as **🖥 api / 1 · terminal**, with Read as its only button: that message answers nothing, also not once an agent runs there again.
+
 Anywhere, `/agents` lists agents and their state.
 
 ### What a reply can and cannot do
@@ -248,6 +250,8 @@ Replies are a remote keyboard, so herdr-push limits them.
 
 - In a private chat with the bot, the sender must be the person the chat belongs to.
 - In a group, set `allowed_users` to the Telegram user ids that may answer. herdr-push does not start with `reply = true` on a group without it. Messages posted in the name of the group (anonymous admins) are ignored.
+
+**Where an agent runs.** Nothing is typed or pressed in a terminal whose agent has exited, or that never had one, see above.
 
 **Where.** A reply acts only on the machines in `reply_machines`. Left out, that is `["local"]`: the machine that runs herdr-push. Add others by the name a message shows in brackets, which is the first part of their address (`prod` for `prod/t3`), or `"*"` for all. Agents on other machines still notify; their messages have no buttons and say that replies are off there. `/read` works for them.
 
@@ -294,7 +298,16 @@ The name follows the terminal. It changes once the terminal has read the same wa
 
 **A notification arrives in the topic of its terminal.** What herdr-push tells about a terminal that has a topic goes into that topic, laid out as in the rich layout. A finished turn is written into the terminal's last message there, when nothing came after that message in the same topic: what is said in another topic does not count. A notification about a terminal without a topic arrives outside the topics, and Telegram shows it in the topic it calls General. What the bot answers you goes where you wrote or tapped.
 
-You answer a notification as before: with a tap, or with a reply to it. **A message typed into a topic that is not a reply to a notification does nothing yet.** That, and starting an agent in a shell, are the next steps.
+You answer a notification as before: with a tap, or with a reply to it.
+
+**`/read` needs no reply in a topic.** Written into a topic, it shows the screen of the terminal of that topic as it is now. Where an agent runs, that is the message a reply `/read` gives, with its buttons. So does a tap on Read under a message the bot no longer remembers, such as one from before herdr-push was started.
+
+**In the topic of a terminal without an agent, `/read` shows that terminal:** a shell, or whatever runs in front, as **🖥 api / 2 · zsh**. This is the one screen that leaves your machine without a notification, and it does so only when you ask:
+
+- only for the machines in `reply_machines`, and never with `screen_lines = 0`;
+- its only button is Read. Nothing is typed into such a terminal: what you write in its topic is refused, whatever it is, and the bot says that no agent runs there.
+
+**The topic does not say which agent text is for.** Text, `/type` and `/keys` still take a reply to a notification, and a choice is still pressed only from the message that showed it. Starting an agent in a shell is the next step.
 
 When Telegram says that a topic does not exist, because someone deleted it, the message goes outside the topics that once, and the topic is made again.
 
@@ -379,7 +392,7 @@ The rich Telegram layout was sent to a live bot and its parts were read from Cla
 
 Topics: what Telegram answers to the calls was first read with a script against a live bot. The part of herdr-push that keeps the topics then ran against a live bot with two made-up terminals. It set the three settings, made both topics, renamed one when its terminal changed, deleted the other when its terminal ended, and made a topic again that had been deleted by hand; `Clear` then deleted what was left, set the settings back and removed the file. Telegram kept the right of people to make topics off when the same call turned topics on; left to itself, turning topics on turns that right on too. The part that reads the terminals from `hc events` ran against a real herdr with a few dozen terminals: it counted them, and it reported a terminal that was started, changed and ended meanwhile. The two parts first ran together in a test, with a script in the place of `hc` and a recording Bot API. Then `herdr-push watch` kept topics for a real window with a few dozen terminals: it set the three settings, made a topic for every terminal on its own machine within the first minute, kept those topics across a restart, and after the restart made the topics for the tabs of other machines, named after those machines. A notification with buttons went out while topics were on. In a Telegram app the list of topics showed, and notifications that were in no topic were answered in the view the app calls All, also one about an agent on another machine. Notifications in the topic of their terminal: a script sent a rich message, a plain one, and one with a button into a topic of a live bot, and Telegram put each there; it put an answer that named no topic into the topic of the message it answered; and it refused a message for a deleted topic with the words herdr-push looks for. A running herdr-push then sent a prompt of an agent into the topic of its terminal. A choice was tapped on it in a Telegram app, inside that topic: the tap arrived with the thread of that topic, and the key reached the terminal. On the same start, the names of 28 of 30 topics lost their address within a minute, and the two that kept it were twins. The renames left no line of their own in the topics. A finished turn was then written into the message of its prompt in a topic, and so was the turn after it: in the app, the message that had been sent as the prompt showed the finished turn, with Input under it. The log did not say that such a turn was written and not sent; it does now. A reply written inside a topic arrived as a reply, with the thread of that topic. A message there that is no reply, and a topic that is found gone, were not seen in a run. Input: a script sent a message that opens the reply field into a topic of a live bot, and Telegram took it. Input was then tapped in a Telegram app, on a finished turn inside a topic: the bot's question arrived there as a reply to that turn, the app took what was written as a reply to the question, and by the log the text reached the terminal whole. What herdr reports of the terminals of another machine when the link to it drops is not known either, which is why a list without such a terminal deletes nothing. A terminal on another machine that ends while the link to it is down has not been seen in a run. Later the same herdr-push ran for a window of 30 terminals, 10 of them on other machines: the number of topics it remembered went from 30 to 29 and back to 30 while it ran, and then matched the terminals of the window one to one. A topic leaves that count only when Telegram took its deletion; the log has no line for that, so no single deletion was watched. Then a tab of another machine was closed in the window on purpose. About a minute later its topic was gone from the ones herdr-push remembers, nothing else had changed, and the 29 topics that were left matched the 29 terminals of the window one to one. Whether the Telegram app still showed the topic was not looked at.
 
-Names without the address of the terminal, and Read beside Input, were seen in a Telegram app on a finished turn in a topic. Sending a notification again after Telegram's servers failed to take it or gave no answer, a prompt that is sent until it arrives, and the refusal of a finished turn that is older than what the chat shows are covered by tests only: after the one failure that led to them, none has happened in a run.
+Names without the address of the terminal, and Read beside Input, were seen in a Telegram app on a finished turn in a topic. Sending a notification again after Telegram's servers failed to take it or gave no answer, a prompt that is sent until it arrives, and the refusal of a finished turn that is older than what the chat shows are covered by tests only: after the one failure that led to them, none has happened in a run. `/read` in a topic without a reply, the screen of a terminal without an agent, and the refusal to type where no agent runs are covered by tests only so far.
 
 Not supported yet:
 

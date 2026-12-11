@@ -286,6 +286,26 @@ func (k *Keeper) Thread(source, address string) (int64, bool) {
 	return t.Thread, ok
 }
 
+// TerminalOf returns the terminal that lives in a topic now, as herdr last
+// told of it. A topic whose terminal has ended, or has not been seen in
+// this run, names none: nothing is asked of a terminal on the strength of
+// what an earlier run remembered.
+func (k *Keeper) TerminalOf(thread int64) (herdr.Terminal, bool) {
+	if thread == 0 {
+		return herdr.Terminal{}, false // the chat outside the topics
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for id, topic := range k.have {
+		if topic.Thread != thread || k.ended[id] {
+			continue
+		}
+		t, followed := k.terms[id]
+		return t, followed
+	}
+	return herdr.Terminal{}, false
+}
+
 // Run does what is due, one call at a time, until ctx ends.
 func (k *Keeper) Run(ctx context.Context) {
 	for ctx.Err() == nil {

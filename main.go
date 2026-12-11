@@ -236,11 +236,13 @@ func run(path string) error {
 		n := n
 		nt := n.Notifier()
 		w.Targets = append(w.Targets, watch.Target{Notifier: nt, Wants: func(ev string) bool { return n.Wants(ev, c.On) }})
+		var answers *reply.Telegram
 		if n.Reply {
-			replies = answering(n, nt.(*notify.Telegram), w, byName, *c.ScreenLines)
+			answers = answering(n, nt.(*notify.Telegram), w, byName, *c.ScreenLines)
+			replies = answers
 		}
 		if n.Topics() {
-			startTopics(ctx, n, nt.(*notify.Telegram), bs)
+			startTopics(ctx, n, nt.(*notify.Telegram), answers, bs)
 		}
 	}
 	if replies != nil {
