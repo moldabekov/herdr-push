@@ -313,7 +313,23 @@ const (
 	// failure lasts from seconds to minutes, so the tries are spread wider
 	// than for a lost route: the last comes 70 seconds after the first.
 	downPause = 10 * time.Second
+	// maxPause is the longest wait between two sends of one notification.
+	maxPause = time.Minute
+	// maxDoublings is how often a pause doubles. Past it every pause is
+	// longer than maxPause anyway, and a shift by more than some thirty
+	// would turn a duration into nothing.
+	maxDoublings = 5
+	// maxUnanswered is how many sends of one prompt may end without an
+	// answer. Each of them may have arrived, so this is also how many
+	// copies of a prompt a poor connection can put into a chat.
+	maxUnanswered = 3
 )
+
+// pause is the wait before the send after the try-th: base, doubled with
+// every try, and never more than maxPause.
+func pause(base time.Duration, try int) time.Duration {
+	return min(base<<min(try-1, maxDoublings), maxPause)
+}
 
 // Notify builds the message for an event and sends it to every target that
 // wants it. rev is the agent's revision when the event was seen.
@@ -356,41 +372,94 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 // more than maxRateWait, or after maxSends sends.
 func (w *Watcher) deliver(ctx context.Context, t Target, m notify.Message, a herdr.Agent, rev uint64) {
 	var wait, waited time.Duration
+	unanswered := 0
+	name, key := t.Notifier.Name(), a.Key()
 	for try := 1; ; try++ {
 		sctx, cancel := context.WithTimeout(ctx, wait+sendTimeout)
 		s, err := t.Notifier.Send(sctx, m)
 		cancel()
 		if err == nil {
-			w.logf("%s: %s %s (%s)", t.Notifier.Name(), m.Event, a.Key(), m.Where)
-			if w.OnSent != nil {
-				w.OnSent(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev})
-			}
+			w.arrived(Delivery{Notifier: t.Notifier, Sent: s, Agent: a, Message: m, Rev: rev}, try)
 			return
 		}
-		next, ok := retry(err, try)
+		next, ok := retry(err, try, m.Event)
 		if !ok || ctx.Err() != nil {
-			w.logf("%s: %s %s: %v", t.Notifier.Name(), m.Event, a.Key(), err)
+			w.logf("%s: %s %s: %v", name, m.Event, key, err)
 			return
+		}
+		if next.unanswered {
+			unanswered++
 		}
 		wait = next.wait
 		waited += next.wait + next.pause
-		if try == maxSends || waited > maxRateWait {
-			w.logf("%s: gave up on %s %s after %d tries: %v", t.Notifier.Name(), m.Event, a.Key(), try, err)
+		asked := m.Event == "blocked" && w.asks(key, rev)
+		if unanswered == maxUnanswered || !asked && (try == maxSends || waited > maxRateWait) {
+			w.logf("%s: gave up on %s %s after %d tries: %v", name, m.Event, key, try, err)
 			return
 		}
-		w.logf("%s: %s %s: %v; sending it again then", t.Notifier.Name(), m.Event, a.Key(), err)
+		w.logAgain(name, m.Event, key, try, err)
 		if w.rest(ctx, next.pause) != nil {
 			return // the watcher ended
+		}
+		if m.Event == "blocked" && w.asksElse(key, rev) {
+			w.logf("%s: %s %s is asked no longer, so it is not sent again", name, m.Event, key)
+			return
 		}
 	}
 }
 
+// arrived records a notification that a service took, at its try-th send.
+func (w *Watcher) arrived(d Delivery, try int) {
+	name, event, key := d.Notifier.Name(), d.Message.Event, d.Agent.Key()
+	if try > 1 {
+		w.logf("%s: %s %s (%s) after %d tries", name, event, key, d.Message.Where, try)
+	} else {
+		w.logf("%s: %s %s (%s)", name, event, key, d.Message.Where)
+	}
+	if w.OnSent != nil {
+		w.OnSent(d)
+	}
+}
+
+// logAgain says that a send failed and is made again. A prompt may be sent
+// for as long as its agent asks, so past the tries every notification gets
+// the log says so once and is then silent until the prompt arrives or the
+// sending ends.
+func (w *Watcher) logAgain(name, event, key string, try int, err error) {
+	switch {
+	case try < maxSends:
+		w.logf("%s: %s %s: %v; sending it again then", name, event, key, err)
+	case try == maxSends:
+		w.logf("%s: %s %s: %v; it keeps being sent while its agent asks, %s apart at most", name, event, key, err, maxPause)
+	}
+}
+
+// asks reports whether an agent the watcher knows still has the status of
+// revision rev: it asks what it asked when the prompt was seen. Of an agent
+// the watcher does not know, nothing is known.
+func (w *Watcher) asks(key string, rev uint64) bool {
+	_, now, ok := w.Agent(key)
+	return ok && now == rev
+}
+
+// asksElse reports whether an agent the watcher knows has gone on from the
+// status of revision rev: it was answered, or asks something else, or the
+// stream of its backend was lost and what it does is not known.
+func (w *Watcher) asksElse(key string, rev uint64) bool {
+	_, now, ok := w.Agent(key)
+	return ok && now != rev
+}
+
 // again is how a send that failed is made once more: after pause, and with
 // wait more time, in which the service holds the message until it may go.
-type again struct{ pause, wait time.Duration }
+// unanswered marks a send that left and got no answer: it may have arrived.
+type again struct {
+	pause, wait time.Duration
+	unanswered  bool
+}
 
 // retry reports whether the send that failed with err, the try-th of its
-// notification, may be made again, and how.
+// notification of an event, may be made again, and how.
 //
 // A service that refused the message for sending too much says how long: it
 // is asked again with that time on top, and waits itself. A message that
@@ -401,21 +470,28 @@ type again struct{ pause, wait time.Duration }
 // waiting. Now and then it did arrive, and is then there twice: the copy
 // the bot got no answer for is unknown to it and answers nothing.
 //
-// After every other failure, above all a send that got no answer in time,
-// nothing says whether the message arrived. It is not sent again: on a
-// poor connection that would show most prompts twice.
-func retry(err error, try int) (again, bool) {
+// A send to Telegram that left and got no answer may have arrived as well
+// as not. A prompt is sent again all the same, a few times: an agent that
+// waits unnoticed costs more than a prompt shown twice. A finished turn or
+// an error is not: there a second message is only noise.
+//
+// After every other failure the message is not sent again.
+func retry(err error, try int, event string) (again, bool) {
 	var refusal *notify.RateLimited
 	if errors.As(err, &refusal) {
 		return again{wait: max(refusal.After, 0)}, true
 	}
 	var unsent *notify.NotSent
 	if errors.As(err, &unsent) {
-		return again{pause: unsentPause << (try - 1)}, true
+		return again{pause: pause(unsentPause, try)}, true
 	}
 	var down *notify.Unavailable
 	if errors.As(err, &down) {
-		return again{pause: downPause << (try - 1)}, true
+		return again{pause: pause(downPause, try)}, true
+	}
+	var silent *notify.NoAnswer
+	if errors.As(err, &silent) && event == "blocked" {
+		return again{pause: pause(downPause, try), unanswered: true}, true
 	}
 	return again{}, false
 }

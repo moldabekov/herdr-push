@@ -186,7 +186,7 @@ func postLimit(ctx context.Context, target string, body []byte, header http.Head
 		if !left.Load() {
 			return nil, &NotSent{Err: err}
 		}
-		return nil, err
+		return nil, &unanswered{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
@@ -214,6 +214,15 @@ type statusError struct {
 }
 
 func (e *statusError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.code, e.text) }
+
+// unanswered is the error of a request that left and got no answer at all:
+// the time ran out, or the connection ended first. Whether it arrived is
+// not known. An answer that broke off halfway is not this: there the
+// service did answer, and its status said how.
+type unanswered struct{ err error }
+
+func (e *unanswered) Error() string { return e.err.Error() }
+func (e *unanswered) Unwrap() error { return e.err }
 
 // hostOf names the host of a URL for an error message, without the rest.
 func hostOf(target string) string {

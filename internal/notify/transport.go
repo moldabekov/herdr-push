@@ -62,6 +62,21 @@ type Unavailable struct {
 func (e *Unavailable) Error() string { return fmt.Sprintf("telegram %s: %v", e.Method, e.Err) }
 func (e *Unavailable) Unwrap() error { return e.Err }
 
+// NoAnswer is the error of a request to Telegram that left and got no
+// answer: the time ran out, or the connection ended first. Nothing says
+// whether it arrived. Whoever makes it again must accept that it arrives
+// twice, and far more often than after Unavailable: over a link that
+// carries requests and loses the answers, every one of them arrives.
+//
+// Like Unavailable it gives no leave to repeat a call.
+type NoAnswer struct {
+	Method string
+	Err    error
+}
+
+func (e *NoAnswer) Error() string { return fmt.Sprintf("telegram %s: %v", e.Method, e.Err) }
+func (e *NoAnswer) Unwrap() error { return e.Err }
+
 // File goes along with a call. Parameters point at it as attach://Name.
 type File struct {
 	Name string
@@ -147,6 +162,10 @@ func (t *Telegram) do(ctx context.Context, method string, body []byte, header ht
 		var status *statusError
 		if errors.As(err, &status) && status.code >= http.StatusInternalServerError {
 			return &Unavailable{Method: method, Status: status.code, Err: err}
+		}
+		var silent *unanswered
+		if errors.As(err, &silent) {
+			return &NoAnswer{Method: method, Err: err}
 		}
 		return fmt.Errorf("telegram %s: %w", method, err)
 	}

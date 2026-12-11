@@ -1435,3 +1435,240 @@ func TestANotificationCarriesItsRevisionInTheMessage(t *testing.T) {
 		t.Errorf("messages %+v, want one with revision 4", all.got)
 	}
 }
+
+// silent is what a send fails with when it left and no answer came.
+func silent() error {
+	return &notify.NoAnswer{Method: "sendRichMessage", Err: errors.New("api.telegram.org: context deadline exceeded")}
+}
+
+// asking is a watcher that knows t1 and that it waits, with one service and
+// a record of the log and of the pauses between sends.
+type asking struct {
+	w      *Watcher
+	rev    uint64
+	logged []string
+	paused []time.Duration
+	during func(pause int) // runs in every pause, with its number from 1
+}
+
+func newAsking(t *testing.T, n notify.Notifier) *asking {
+	t.Helper()
+	k := &asking{}
+	k.w = &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(format string, args ...any) { k.logged = append(k.logged, fmt.Sprintf(format, args...)) },
+		sleep: func(_ context.Context, d time.Duration) error {
+			k.paused = append(k.paused, d)
+			if k.during != nil {
+				k.during(len(k.paused))
+			}
+			return nil
+		},
+	}
+	k.w.Observe(agent("t1", "working"), true)
+	k.w.Observe(agent("t1", "blocked"), false)
+	_, k.rev, _ = k.w.Agent("core/t1")
+	return k
+}
+
+func (k *asking) notify(event string) {
+	k.w.Notify(context.Background(), nil, agent("t1", event), event, k.rev)
+}
+
+func (k *asking) log() string { return strings.Join(k.logged, "\n") }
+
+func repeat(err error, n int) []error {
+	out := make([]error, n)
+	for i := range out {
+		out[i] = err
+	}
+	return out
+}
+
+// A prompt nobody is told of leaves an agent waiting for as long as it
+// takes someone to look. So while its agent still asks it, a prompt that
+// has certainly not arrived is sent until it does: there is no last try.
+func TestAPromptIsSentUntilItArrivesWhileItsAgentStillAsks(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		want []time.Duration
+	}{
+		"it never left":             {&notify.NotSent{Err: errors.New("no route to host")}, []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute}},
+		"Telegram's servers failed": {down(), []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute}},
+	} {
+		n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(c.err, 10)}
+		k := newAsking(t, n)
+		delivered := 0
+		k.w.OnSent = func(Delivery) { delivered++ }
+		k.notify("blocked")
+		if n.calls != 11 || len(n.got) != 1 || delivered != 1 {
+			t.Errorf("%s: %d sends, %d arrived, %d delivered; want the eleventh send to arrive", name, n.calls, len(n.got), delivered)
+		}
+		if !slices.Equal(k.paused, c.want) {
+			t.Errorf("%s: waited %v, want %v", name, k.paused, c.want)
+		}
+		// The log does not get a line a minute for as long as it takes.
+		all := k.log()
+		if again, keeps := strings.Count(all, "sending it again then"), strings.Count(all, "keeps being sent"); again != maxSends-1 || keeps != 1 {
+			t.Errorf("%s: the log says %d times that it is sent again and %d times that it keeps being sent, want %d and 1:\n%s", name, again, keeps, maxSends-1, all)
+		}
+		if !strings.Contains(all, "bot: blocked core/t1 (api / 1) after 11 tries") {
+			t.Errorf("%s: the log does not say after how many sends it arrived:\n%s", name, all)
+		}
+	}
+}
+
+// Once the agent goes on, the prompt is of no use to anyone.
+func TestAPromptIsNotSentAgainOnceItsAgentAsksItNoLonger(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(&notify.NotSent{Err: errors.New("no route to host")}, 50)}
+	k := newAsking(t, n)
+	k.during = func(pause int) {
+		if pause == 6 { // someone answered at the desk
+			k.w.Observe(agent("t1", "working"), false)
+		}
+	}
+	k.notify("blocked")
+	if n.calls != 6 || len(n.got) != 0 {
+		t.Errorf("%d sends, %d arrived; want six sends and no more", n.calls, len(n.got))
+	}
+	if all := k.log(); !strings.Contains(all, "bot: blocked core/t1 is asked no longer, so it is not sent again") {
+		t.Errorf("the log does not say why the sending ended:\n%s", all)
+	}
+}
+
+// That holds from the first pause on, not only past the tries of before.
+func TestAPromptAnsweredDuringTheFirstPauseIsNotSentAgain(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(down(), 50)}
+	k := newAsking(t, n)
+	k.during = func(int) { k.w.Observe(agent("t1", "working"), false) }
+	k.notify("blocked")
+	if n.calls != 1 {
+		t.Errorf("%d sends, want one", n.calls)
+	}
+}
+
+// A send that left and got no answer may have arrived. Over a link that
+// carries requests and loses the answers every try would put one more
+// prompt into the chat, so these tries have an end whatever the agent does.
+func TestAPromptThatGetsNoAnswerIsSentThreeTimesAtMost(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(silent(), 50)}
+	k := newAsking(t, n)
+	k.notify("blocked")
+	if n.calls != maxUnanswered || maxUnanswered != 3 {
+		t.Errorf("%d sends, want %d", n.calls, maxUnanswered)
+	}
+	if want := []time.Duration{downPause, 2 * downPause}; !slices.Equal(k.paused, want) {
+		t.Errorf("waited %v, want %v", k.paused, want)
+	}
+	if all := k.log(); !strings.Contains(all, "gave up on blocked core/t1 after 3 tries") {
+		t.Errorf("the log does not say that it was given up:\n%s", all)
+	}
+}
+
+// The sends without an answer are counted by themselves: failures of
+// another kind in between neither use them up nor give them back.
+func TestSendsWithoutAnAnswerAreCountedAmongOtherFailures(t *testing.T) {
+	unsent := &notify.NotSent{Err: errors.New("no route to host")}
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{silent(), unsent, down(), silent(), unsent, unsent, silent(), unsent}}
+	k := newAsking(t, n)
+	k.notify("blocked")
+	if n.calls != 7 || len(n.got) != 0 {
+		t.Errorf("%d sends, %d arrived; want it given up with the third send that got no answer, the seventh", n.calls, len(n.got))
+	}
+}
+
+// The same against a Bot API that takes every message and never answers,
+// with the bot as it runs.
+func TestAPromptIsNotSentForEverToABotAPIThatNeverAnswers(t *testing.T) {
+	taken := 0
+	var mu sync.Mutex
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		taken++
+		mu.Unlock()
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer s.Close()
+	k := newAsking(t, &notify.Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true})
+	k.notify("blocked")
+	mu.Lock()
+	defer mu.Unlock()
+	if taken != maxUnanswered {
+		t.Errorf("the Bot API took %d messages, want %d and no more", taken, maxUnanswered)
+	}
+}
+
+// Only a prompt is sent again after no answer, and only a prompt is sent
+// without a last try. A finished turn is news for a while, not for ever.
+func TestAFinishedTurnKeepsTheRulesOfBefore(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(silent(), 50)}
+	k := newAsking(t, n)
+	k.w.Observe(agent("t1", "done"), false)
+	_, k.rev, _ = k.w.Agent("core/t1")
+	k.notify("done")
+	if n.calls != 1 {
+		t.Errorf("a finished turn without an answer: %d sends, want one", n.calls)
+	}
+	n = &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(down(), 50)}
+	k = newAsking(t, n)
+	k.w.Observe(agent("t1", "done"), false)
+	_, k.rev, _ = k.w.Agent("core/t1")
+	k.notify("done")
+	if n.calls != maxSends {
+		t.Errorf("a finished turn Telegram fails to take: %d sends, want %d", n.calls, maxSends)
+	}
+}
+
+// Whether an agent still asks is known only of an agent the watcher has
+// seen. For any other the tries end as they did.
+func TestAPromptOfAnAgentTheWatcherDoesNotKnowHasALastTry(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(down(), 50)}
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(string, ...any) {},
+		sleep:   func(context.Context, time.Duration) error { return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != maxSends {
+		t.Errorf("%d sends, want %d", n.calls, maxSends)
+	}
+}
+
+// When the watcher loses the stream of herdr, every agent of it gets a new
+// revision: what it asks then is not known to be what it asked. A prompt
+// that is still on its way ends there.
+func TestAPromptOnItsWayEndsWhenTheStreamIsLost(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: repeat(down(), 50)}
+	k := newAsking(t, n)
+	k.during = func(pause int) {
+		if pause == 2 {
+			k.w.lost("core")
+		}
+	}
+	k.notify("blocked")
+	if n.calls != 2 {
+		t.Errorf("%d sends, want two", n.calls)
+	}
+}
+
+// The pause doubles and stays at a minute. Left to double, it would pass
+// what a duration holds after some thirty tries and turn into no pause at
+// all: a send after a send, without end.
+func TestThePauseBetweenSendsNeverPassesAMinute(t *testing.T) {
+	for _, base := range []time.Duration{unsentPause, downPause} {
+		last := time.Duration(0)
+		for try := 1; try <= 200; try++ {
+			p := pause(base, try)
+			if p < last || p <= 0 || p > maxPause {
+				t.Fatalf("base %v, try %d: the pause is %v after %v, want it to grow up to %v", base, try, p, last, maxPause)
+			}
+			last = p
+		}
+		if last != maxPause || maxPause != time.Minute {
+			t.Errorf("base %v: the pause ends at %v, want a minute", base, last)
+		}
+	}
+}
