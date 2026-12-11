@@ -115,7 +115,7 @@ func TestAFinishedTurnComesNewWhenSomethingCameAfterTheAgentsMessage(t *testing.
 				t.Fatal(err)
 			}
 		},
-		"a message of the person": func(_ *testing.T, bot *Telegram) { bot.Saw(2) },
+		"a message of the person": func(_ *testing.T, bot *Telegram) { bot.Saw(0, 2) },
 	}
 	for name, after := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -137,7 +137,7 @@ func TestAnOlderMessageOfThePersonDoesNotHideTheAgentsMessage(t *testing.T) {
 	chatting(api)
 	send(t, bot, about(t, "blocked", "bash"))
 	send(t, bot, about(t, "blocked", "bash")) // message 2
-	bot.Saw(1)                                // an update that comes late
+	bot.Saw(0, 1)                             // an update that comes late
 	send(t, bot, done(t))
 	if c := api.last(methodEditText); c.params["message_id"] != float64(2) {
 		t.Errorf("message %v was changed, want 2: %v", c.params["message_id"], api.methods())
@@ -490,7 +490,7 @@ func TestWhatArrivesWhileAFinishedTurnWaitsIsNotPassedOver(t *testing.T) {
 	for len(clock.waits()) == 0 && ctx.Err() == nil {
 		time.Sleep(time.Millisecond)
 	}
-	bot.Saw(2)
+	bot.Saw(0, 2)
 	clock.forward(31 * time.Second)
 	wg.Wait()
 	if api.count(methodEditText) != 0 || api.count(methodSendRich) != 2 {

@@ -299,6 +299,52 @@ func TestAnotherTerminalAtItsAddressEndsATerminalOfAnotherMachine(t *testing.T) 
 	}
 }
 
+// A message that Telegram refuses because its topic is gone tells the
+// keeper so: someone deleted the topic.
+func TestATopicThatTelegramSaysIsGoneIsMadeAgain(t *testing.T) {
+	g := newRig(t)
+	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
+	g.allDue()
+	g.k.Lost(101)
+	if _, ok := g.k.Thread("core", "t7"); ok {
+		t.Errorf("the topic that is gone is still given out")
+	}
+	same(t, "asked", g.allDue(), []string{"create api / 1 · zsh @mbp"})
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 103 {
+		t.Errorf("Thread = %d, %v, want the new topic", thread, ok)
+	}
+	if thread, ok := g.k.Thread("core", "t8"); !ok || thread != 102 {
+		t.Errorf("the other topic is %d, %v, want it untouched", thread, ok)
+	}
+	saved := g.saved()
+	if len(saved) != 2 || saved[0].Thread != 103 || saved[1].Thread != 102 {
+		t.Errorf("the store holds %+v, want the new topic and the other one", saved)
+	}
+	if !strings.Contains(g.log(), "core/t7") {
+		t.Errorf("nothing was logged about the topic that is gone: %q", g.log())
+	}
+}
+
+func TestATopicThatIsGoneAndNotKnownChangesNothing(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.k.Lost(999)
+	same(t, "asked", g.allDue(), nil)
+	if thread, ok := g.k.Thread("core", "t7"); !ok || thread != 101 {
+		t.Errorf("Thread = %d, %v, want the topic kept", thread, ok)
+	}
+}
+
+func TestATopicThatIsGoneIsNotMadeAgainForATerminalThatEnded(t *testing.T) {
+	g := newRig(t)
+	g.k.Seen(tab("t7", 1, "api / 1"))
+	g.allDue()
+	g.k.Ended("core", "t7")
+	g.k.Lost(101)
+	same(t, "asked", g.allDue(), nil)
+}
+
 func TestTwoTerminalsThatReadAlikeAreToldApartByTheirAddresses(t *testing.T) {
 	g := newRig(t)
 	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 1"), tab("t9", 3, "api / 2")})

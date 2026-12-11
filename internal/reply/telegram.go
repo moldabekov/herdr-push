@@ -51,6 +51,9 @@ type Telegram struct {
 	order   []int64
 	live    map[string]view // agent key -> the message that may answer it
 	bg      sync.WaitGroup  // changes of messages that nobody waits for
+	// How the first message from a topic, the first from outside the topics
+	// and the first tap in a topic arrived is logged, once each.
+	firstInTopic, firstOutside, firstTap sync.Once
 }
 
 // rich is a message in the rich layout, kept so that its heading can say
@@ -394,6 +397,10 @@ type message struct {
 	SenderChat     *sender  `json:"sender_chat"`
 	Text           string   `json:"text"`
 	ReplyToMessage *message `json:"reply_to_message"`
+	// Thread is the topic the message is in; 0 outside the topics.
+	Thread int64 `json:"message_thread_id"`
+	// TopicCreated is set on the message with which Telegram made a topic.
+	TopicCreated *struct{} `json:"forum_topic_created"`
 }
 
 func (t *Telegram) logf(format string, args ...any) {
@@ -529,13 +536,50 @@ func (t *Telegram) dispatch(ctx context.Context, u update) {
 	// Whoever wrote a message in the chat, and whatever it holds: the bot's
 	// messages before it are no longer the last ones.
 	if m := u.Message; m != nil && strconv.FormatInt(m.Chat.ID, 10) == t.Bot.ChatID {
-		t.Bot.Saw(m.MessageID)
+		t.Bot.Saw(m.Thread, m.MessageID)
 	}
 	if m := u.Message; m != nil && t.allowed(m.Chat.ID, m.From, m.SenderChat) {
+		t.shape(m, nil)
 		t.handle(ctx, m)
 	}
 	if c := u.CallbackQuery; c != nil && c.Message != nil && t.allowed(c.Message.Chat.ID, c.From, nil) {
+		t.shape(nil, c)
 		t.tap(ctx, c)
+	}
+}
+
+// shape logs how the first message from a topic, the first from outside the
+// topics and the first tap on a message in a topic arrived, once each. What
+// the Telegram apps send from a chat with topics is known from Telegram's
+// documentation only; these lines say what they do. A bot that keeps no
+// topics logs none.
+func (t *Telegram) shape(m *message, c *callback) {
+	switch {
+	case t.Bot.Threads == nil:
+	case c != nil && c.Message.Thread != 0:
+		t.firstTap.Do(func() {
+			t.logf("telegram replies: the first tap on a message in a topic: thread %d", c.Message.Thread)
+		})
+	case m != nil && m.Thread != 0:
+		t.firstInTopic.Do(func() {
+			t.logf("telegram replies: the first message from a topic: thread %d, %s", m.Thread, answering(m))
+		})
+	case m != nil:
+		t.firstOutside.Do(func() {
+			t.logf("telegram replies: the first message outside a topic: %s", answering(m))
+		})
+	}
+}
+
+// answering says what a message is a reply to, for shape.
+func answering(m *message) string {
+	switch r := m.ReplyToMessage; {
+	case r == nil:
+		return "in reply to nothing"
+	case r.TopicCreated != nil:
+		return "in reply to the message that made the topic"
+	default:
+		return fmt.Sprintf("in reply to message %d", r.MessageID)
 	}
 }
 

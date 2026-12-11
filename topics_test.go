@@ -57,6 +57,8 @@ func (b *botAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true}}`)
 	case "createForumTopic":
 		fmt.Fprintf(w, `{"ok":true,"result":{"message_thread_id":%d,"name":"x"}}`, thread)
+	case "sendRichMessage", "sendMessage":
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
 	default:
 		fmt.Fprint(w, `{"ok":true,"result":true}`)
 	}
@@ -197,6 +199,43 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	if _, err := os.Stat(store.Path); err != nil {
 		t.Errorf("no state file at %s: %v", store.Path, err)
 	}
+}
+
+// The keeper and the bot together: what is told about a terminal goes into
+// the topic the keeper made for it, and a topic the bot finds gone is made
+// again.
+func TestANotificationGoesIntoTheTopicOfItsTerminal(t *testing.T) {
+	g := newTopicsRig(t)
+	core := &herdr.Core{HC: fakeHC(t, threeTerminals, "sleep 20")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
+	if g.bot.Threads == nil || g.bot.Lost == nil {
+		t.Fatal("the bot was not told of the topics")
+	}
+	topic := func(again bool) func() bool {
+		return func() bool { got, ok := g.bot.Threads("core", "t1"); return ok && (got != firstThread) == again }
+	}
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never happened; asked %q\nlog:\n%s", what, g.api.asked(), g.log)
+			}
+		}
+	}
+	wait("the topic of the tab", topic(false))
+	prompt := notify.Message{Event: "blocked", Source: "core", Address: "t1", App: "claude-code", Where: "api / 1"}
+	if _, err := g.bot.Send(ctx, prompt); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("sendRichMessage %d", firstThread); !slices.Contains(g.api.asked(), want) {
+		t.Errorf("asked %q, want %q", g.api.asked(), want)
+	}
+	// Telegram says the topic is gone: the keeper makes another.
+	g.bot.Lost(firstThread)
+	wait("another topic for the tab", topic(true))
 }
 
 func TestTopicsAreOffWithoutTheHerdrApp(t *testing.T) {

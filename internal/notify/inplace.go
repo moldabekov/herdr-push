@@ -29,7 +29,19 @@ var ErrRewritten = errors.New("telegram editMessageText: the message shows a fin
 // heading is on its way while its message is rewritten, or never.
 const keepRewritten = 64
 
-// tail is the last message of the chat.
+// mainThread is the chat outside every topic. Telegram has the id
+// generalThread for the topic it calls General, which is the same place:
+// a message the bot sends there has no thread at all.
+const (
+	mainThread    int64 = 0
+	generalThread int64 = 1
+)
+
+// keepThreads is of how many messages the bot remembers the topic they are
+// in, to answer one where it is.
+const keepThreads = 1000
+
+// tail is the last message of a thread.
 type tail struct {
 	id     int64
 	agent  string    // the agent a rich message tells about; empty for any other message
@@ -37,29 +49,67 @@ type tail struct {
 	chosen time.Time // when they did
 }
 
-// chat is what the bot remembers of its chat.
+// chat is what the bot remembers of its chat. A chat with topics has a last
+// message in each of them: a topic shows its own messages only.
 type chat struct {
 	mu        sync.Mutex
-	last      tail
-	rewritten []int64 // the messages that became a finished turn, oldest first
+	last      map[int64]tail  // by thread: its last message
+	threads   map[int64]int64 // message id -> the topic it is in; none for the chat outside the topics
+	order     []int64         // the messages in threads, oldest first
+	rewritten []int64         // the messages that became a finished turn, oldest first
 }
 
-// add notes a message of the chat. Updates may come late, so only a message
-// newer than all the bot knows of becomes the last one.
-func (c *chat) add(id int64, agent string) {
+// add notes a message of a thread. Updates may come late, so only a message
+// newer than all the bot knows of in its thread becomes the last one there.
+func (c *chat) add(thread, id int64, agent string) {
+	if thread == generalThread {
+		thread = mainThread
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if id > c.last.id {
-		c.last = tail{id: id, agent: agent}
+	if c.last == nil {
+		c.last, c.threads = map[int64]tail{}, map[int64]int64{}
+	}
+	if id > c.last[thread].id {
+		c.last[thread] = tail{id: id, agent: agent}
+	}
+	if _, known := c.threads[id]; thread == mainThread || known {
+		return
+	}
+	c.threads[id] = thread
+	c.order = append(c.order, id)
+	if len(c.order) > keepThreads {
+		delete(c.threads, c.order[0])
+		c.order = c.order[1:]
 	}
 }
 
-// lastOf returns the last message of the chat, and whether it tells about
-// agent.
-func (c *chat) lastOf(agent string) (tail, bool) {
+// threadOf returns the topic a message is in, and mainThread for one that is
+// in none or that the bot does not remember.
+func (c *chat) threadOf(id int64) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.last, agent != "" && c.last.agent == agent
+	return c.threads[id]
+}
+
+// lastOf returns the last message of a thread, and whether it tells about
+// agent.
+func (c *chat) lastOf(thread int64, agent string) (tail, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	last := c.last[thread]
+	return last, agent != "" && last.agent == agent
+}
+
+// edit changes what is remembered of a message that is the last one of its
+// thread, and does nothing for any other. c.mu is held.
+func (c *chat) edit(id int64, change func(*tail)) {
+	for thread, last := range c.last {
+		if last.id == id {
+			change(&last)
+			c.last[thread] = last
+		}
+	}
 }
 
 // rewrote notes that a message shows a finished turn now. What was chosen
@@ -67,9 +117,7 @@ func (c *chat) lastOf(agent string) (tail, bool) {
 func (c *chat) rewrote(id int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last.id == id {
-		c.last.chose, c.last.chosen = "", time.Time{}
-	}
+	c.edit(id, func(last *tail) { last.chose, last.chosen = "", time.Time{} })
 	if slices.Contains(c.rewritten, id) {
 		return
 	}
@@ -93,18 +141,59 @@ func agentOf(m Message) string {
 	return m.Source + "/" + m.Address
 }
 
-// Saw tells the bot of a message in its chat that it did not send itself.
-func (t *Telegram) Saw(messageID int64) { t.chat.add(messageID, "") }
+// Saw tells the bot of a message in its chat that it did not send itself,
+// and of the topic it is in: 0 for none.
+func (t *Telegram) Saw(thread, messageID int64) { t.chat.add(thread, messageID, "") }
 
 // Chose notes what the person chose on a message, as the line that says so.
 // A finished turn that is written into that message ends with it.
 func (t *Telegram) Chose(messageID int64, line string) {
 	c := &t.chat
+	now := t.clock().Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last.id == messageID {
-		c.last.chose, c.last.chosen = line, t.clock().Now()
+	c.edit(messageID, func(last *tail) { last.chose, last.chosen = line, now })
+}
+
+// place returns the topic a message goes into. An answer goes where the
+// message it answers is, when the bot remembers that; where it does not,
+// Telegram puts it there itself. Any other message about a terminal goes
+// into that terminal's topic. mainThread is the chat outside every topic.
+func (t *Telegram) place(m Message, replyTo int64) int64 {
+	if replyTo != 0 {
+		return t.chat.threadOf(replyTo)
 	}
+	if t.Threads == nil || m.Address == "" {
+		return mainThread
+	}
+	thread, _ := t.Threads(m.Source, m.Address)
+	return thread
+}
+
+// paramThread names, in a call, the topic a message goes into.
+const paramThread = "message_thread_id"
+
+// deliver sends a message: into a topic when thread is one. When Telegram
+// says that topic is gone, Lost hears of it and the message goes outside
+// the topics this once, without the message it was to answer, which went
+// with the topic. A message is never dropped for want of a topic. It
+// returns the thread the message went into.
+func (t *Telegram) deliver(ctx context.Context, method string, params map[string]any, files []File, result any, thread int64) (int64, error) {
+	if thread == mainThread {
+		return mainThread, t.send(ctx, method, params, files, result)
+	}
+	params[paramThread] = thread
+	err := t.send(ctx, method, params, files, result)
+	if !errors.Is(topicErr(err), ErrNoTopic) {
+		return thread, err
+	}
+	t.logf("telegram: topic %d is gone, so the message goes outside the topics: %v", thread, err)
+	if t.Lost != nil {
+		t.Lost(thread)
+	}
+	delete(params, paramThread)
+	delete(params, "reply_parameters")
+	return mainThread, t.send(ctx, method, params, files, result)
 }
 
 // choice returns the line that says what was chosen on a message, when the
@@ -128,16 +217,17 @@ func (s Sent) Closing(line string) Sent {
 }
 
 // finish writes a finished turn into the agent's last message, when that is
-// still the last one of the chat. told is false when the turn has to be
-// sent as a message of its own.
+// still the last one of its thread: of the terminal's topic, or of the chat
+// outside the topics. told is false when the turn has to be sent as a
+// message of its own.
 //
 // Only a refusal of the change leads to a new message. After any other
 // failure the change may still arrive, and a message on top would tell the
 // turn twice. One that Telegram refuses for sending too much goes back to
 // the caller, who sends the turn again later.
 func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool, err error) {
-	agent := agentOf(m)
-	if _, ok := t.chat.lastOf(agent); !ok {
+	agent, thread := agentOf(m), t.place(m, 0)
+	if _, ok := t.chat.lastOf(thread, agent); !ok {
 		return Sent{}, false, nil
 	}
 	// While Telegram refuses messages, this one waits like every other.
@@ -148,7 +238,7 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 	l := t.Layout(m, t.Answers(m.Address))
 	t.edits.Lock()
 	defer t.edits.Unlock()
-	last, ok := t.chat.lastOf(agent)
+	last, ok := t.chat.lastOf(thread, agent)
 	if !ok {
 		return Sent{}, false, nil // something came meanwhile
 	}

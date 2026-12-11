@@ -3,6 +3,7 @@ package notify
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -274,6 +275,12 @@ type Telegram struct {
 	Plain bool
 	// Logf takes what the bot has to say; log.Printf unless set.
 	Logf func(format string, args ...any)
+	// Threads, when set, returns the topic of the terminal at an address:
+	// with the topics layout, (*topics.Keeper).Thread. A notification about
+	// a terminal that has a topic is sent into it.
+	Threads func(source, address string) (int64, bool)
+	// Lost, when set, hears of a topic that Telegram says is gone.
+	Lost func(thread int64)
 
 	pace      pace                         // holds messages back after Telegram refused one
 	chat      chat                         // which message is the last one, and what became of the others
@@ -383,31 +390,49 @@ type Button struct {
 	Style string `json:"style,omitempty"` // success, primary or danger; none when empty
 }
 
-// SendWithButtons posts HTML text with rows of inline buttons.
+// SendWithButtons posts HTML text with rows of inline buttons. An answer
+// goes where the message it answers is, see place.
 func (t *Telegram) SendWithButtons(ctx context.Context, text string, replyTo int64, rows [][]Button) (int64, error) {
-	return t.sendPlain(ctx, text, replyTo, rows, false)
+	return t.sendPlain(ctx, plain{text: text, replyTo: replyTo, thread: t.place(Message{}, replyTo), rows: rows})
 }
 
-// sendPlain is SendWithButtons that can also post without a sound.
-func (t *Telegram) sendPlain(ctx context.Context, text string, replyTo int64, rows [][]Button, silent bool) (int64, error) {
-	params := map[string]any{"chat_id": t.ChatID, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
-	if replyTo != 0 {
-		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
+// plain is a message in HTML text.
+type plain struct {
+	text    string
+	replyTo int64 // the message it answers; 0 for none
+	thread  int64 // the topic it goes into; mainThread for none
+	rows    [][]Button
+	silent  bool // posted without a sound
+}
+
+// sendPlain posts a plain message and returns its id.
+func (t *Telegram) sendPlain(ctx context.Context, p plain) (int64, error) {
+	params := map[string]any{"chat_id": t.ChatID, "text": p.text, "parse_mode": "HTML", "link_preview_options": map[string]any{"is_disabled": true}}
+	if p.replyTo != 0 {
+		params["reply_parameters"] = map[string]any{"message_id": p.replyTo, "allow_sending_without_reply": true}
 	}
-	if len(rows) > 0 {
-		params["reply_markup"] = map[string]any{"inline_keyboard": rows}
+	if len(p.rows) > 0 {
+		params["reply_markup"] = map[string]any{"inline_keyboard": p.rows}
 	}
-	if silent {
+	if p.silent {
 		params["disable_notification"] = true
 	}
-	var res struct {
-		MessageID int64 `json:"message_id"`
-	}
-	if err := t.send(ctx, methodSendMessage, params, nil, &res); err != nil {
+	var res posted
+	thread, err := t.deliver(ctx, methodSendMessage, params, nil, &res, p.thread)
+	if err != nil {
 		return 0, err
 	}
-	t.chat.add(res.MessageID, "")
+	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, "")
 	return res.MessageID, nil
+}
+
+// posted is what Telegram answers a message with. It names the topic the
+// message is in, also where the bot named none and Telegram chose it: an
+// answer goes where the message it answers is.
+type posted struct {
+	MessageID int64           `json:"message_id"`
+	Thread    int64           `json:"message_thread_id"`
+	Rich      json.RawMessage `json:"rich_message"`
 }
 
 // MinPromptLines is how many lines of a screen that shows a prompt are read
@@ -562,7 +587,7 @@ func (t *Telegram) postPlain(ctx context.Context, m Message, answers bool, reply
 		// Without this line, a message with no buttons looks like a bug.
 		text += "\n<i>" + html.EscapeString(RepliesOff(m.Address)) + "</i>"
 	}
-	id, err := t.sendPlain(ctx, text, replyTo, rows, m.Event == "done")
+	id, err := t.sendPlain(ctx, plain{text: text, replyTo: replyTo, thread: t.place(m, replyTo), rows: rows, silent: m.Event == "done"})
 	if err != nil {
 		return Sent{}, err
 	}

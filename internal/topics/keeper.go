@@ -252,6 +252,28 @@ func (k *Keeper) Ended(source, address string) {
 	k.nudge()
 }
 
+// Lost takes that Telegram says a topic is gone: a message for it was
+// refused. Someone deleted it. It is forgotten, and its terminal, when that
+// lives, gets a new one.
+func (k *Keeper) Lost(thread int64) {
+	k.mu.Lock()
+	for id, t := range k.have {
+		if t.Thread == thread {
+			k.gone(id)
+		}
+	}
+	k.mu.Unlock()
+	k.nudge()
+}
+
+// gone forgets the topic of a terminal, which is no more. k.mu is held.
+func (k *Keeper) gone(id string) {
+	k.logf("topics: the topic of %s is gone, so it is made again", keyOf(id))
+	delete(k.have, id)
+	delete(k.renamed, id)
+	k.unsaved = true
+}
+
 // Thread returns the topic of the terminal that lives at an address now.
 func (k *Keeper) Thread(source, address string) (int64, bool) {
 	k.mu.Lock()
@@ -524,10 +546,7 @@ func (k *Keeper) done(j *job, err error, now time.Time) {
 	case gone:
 		// Someone deleted the topic by hand. Its terminal lives, so it gets
 		// a new one.
-		k.logf("topics: the topic of %s is gone, so it is made again", keyOf(j.id))
-		delete(k.have, j.id)
-		delete(k.renamed, j.id)
-		k.unsaved = true
+		k.gone(j.id)
 	case errors.As(err, &refusal) && (j.kind == jobRename || j.kind == jobDelete):
 		// Telegram has something against this call about this topic. The
 		// other topics do not wait for it. A refused creation or setup is

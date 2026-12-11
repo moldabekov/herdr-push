@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,7 @@ type Layout struct {
 	picture string // the part of Body that shows the picture
 	footer  string // the end of Body, which says how to answer
 	agent   string // the agent it tells about
+	thread  int64  // the topic it goes into; mainThread for none
 }
 
 // Heading returns text as the heading of a rich message.
@@ -308,14 +310,12 @@ func (t *Telegram) SendRich(ctx context.Context, l Layout, replyTo int64) (Sent,
 	if l.Silent {
 		params["disable_notification"] = true
 	}
-	var res struct {
-		MessageID int64           `json:"message_id"`
-		Rich      json.RawMessage `json:"rich_message"`
-	}
-	if err := t.send(ctx, methodSendRich, params, files, &res); err != nil {
+	var res posted
+	thread, err := t.deliver(ctx, methodSendRich, params, files, &res, l.thread)
+	if err != nil {
 		return Sent{}, err
 	}
-	t.chat.add(res.MessageID, l.agent)
+	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, l.agent)
 	return l.kept(res.MessageID, res.Rich), nil
 }
 
@@ -379,7 +379,9 @@ func (t *Telegram) EditRich(ctx context.Context, messageID int64, heading string
 func (t *Telegram) Post(ctx context.Context, m Message, replyTo int64) (Sent, error) {
 	answers := t.Answers(m.Address)
 	if m.Event != "test" && t.Full() {
-		sent, err := t.SendRich(ctx, t.Layout(m, answers), replyTo)
+		l := t.Layout(m, answers)
+		l.thread = t.place(m, replyTo)
+		sent, err := t.SendRich(ctx, l, replyTo)
 		var refusal *Rejected
 		if !errors.As(err, &refusal) {
 			return sent, err

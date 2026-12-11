@@ -60,6 +60,8 @@ func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, bs 
 		log.Printf("topics are off: they need the herdr app (hc); the herdr TUI does not say which terminals there are")
 		return
 	}
+	// What is told about a terminal goes into its topic from here on.
+	bot.Threads, bot.Lost = keeper.Thread, keeper.Lost
 	log.Printf("topics on for chat %s: one for every terminal of the herdr window, remembered in %s", n.ChatID, store.Path)
 	go keeper.Run(ctx)
 }
