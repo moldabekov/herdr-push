@@ -97,7 +97,11 @@ After the connection to herdr was interrupted, herdr-push compares the new state
 
 Each service gets its notification on its own: a service that is slow does not hold up the others.
 
-A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That can happen when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so. A notification that left and got no answer is not sent again, because it may have arrived.
+A notification that never left your machine is sent again: there was no connection, or it broke before the message was on it. That can happen when a laptop wakes up or changes networks. It goes again after 2, 4 and 8 seconds, then it is given up, and the log says so.
+
+A notification that Telegram's own servers failed to take is sent again too: Telegram answered with an HTTP status of 500 or more, such as `502 Bad Gateway`. It goes again after 10, 20 and 40 seconds, then it is given up. Such a message has most likely not arrived. Now and then it has, and is then in the chat twice: the first copy is unknown to the bot, so its buttons and a reply to it only get the answer that the bot does not know which agent it was about. This holds for Telegram only; a webhook or another service that answers this way is not sent to again.
+
+A notification that left and got no answer in time is not sent again, because nothing says whether it arrived.
 
 ## Services
 

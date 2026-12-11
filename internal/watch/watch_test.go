@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"sort"
@@ -1231,6 +1234,174 @@ func TestTwinsThatWaitAtTheStartAreBothNamedWithTheirAddresses(t *testing.T) {
 			}
 		case <-ctx.Done():
 			t.Fatal("two prompts were not delivered")
+		}
+	}
+}
+
+// down is what a send fails with when Telegram's own servers fail.
+func down() error {
+	return &notify.Unavailable{Method: "sendRichMessage", Status: http.StatusBadGateway, Err: errors.New("HTTP 502: Bad Gateway")}
+}
+
+// Telegram's servers fail for seconds or minutes at a time. A message they
+// failed to take has most likely not arrived, and a prompt nobody is told
+// of leaves an agent waiting. So it is sent again, at the price of a
+// message that now and then arrives twice.
+func TestANotificationTelegramFailedToTakeIsSentAgain(t *testing.T) {
+	for _, event := range []string{"blocked", "done", "error"} {
+		n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{down(), down()}}
+		var logged []string
+		var paused []time.Duration
+		delivered := 0
+		w := &Watcher{
+			Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+			OnSent:  func(Delivery) { delivered++ },
+			Logf:    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+			sleep:   func(_ context.Context, d time.Duration) error { paused = append(paused, d); return nil },
+		}
+		w.Notify(context.Background(), nil, agent("t1", event), event, 1)
+		if n.calls != 3 || len(n.got) != 1 || delivered != 1 {
+			t.Errorf("%s: %d sends, %d arrived, %d delivered; want the third send to arrive", event, n.calls, len(n.got), delivered)
+		}
+		if want := []time.Duration{downPause, 2 * downPause}; !slices.Equal(paused, want) {
+			t.Errorf("%s: waited %v between the sends, want %v", event, paused, want)
+		}
+		if all := strings.Join(logged, "\n"); strings.Count(all, "HTTP 502: Bad Gateway; sending it again then") != 2 {
+			t.Errorf("%s: log = %q, want both failures and that it is sent again", event, all)
+		}
+	}
+}
+
+// Such a failure lasts longer than a lost route. The tries are spread so
+// that the last comes more than a minute after the first, and still within
+// the time a notification is worth waiting for.
+func TestANotificationTelegramKeepsFailingToTakeIsGivenUp(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{down(), down(), down(), down(), down(), down()}}
+	var logged []string
+	var paused []time.Duration
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+		sleep:   func(_ context.Context, d time.Duration) error { paused = append(paused, d); return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if want := []time.Duration{downPause, 2 * downPause, 4 * downPause}; !slices.Equal(paused, want) {
+		t.Fatalf("waited %v between the sends, want %v", paused, want)
+	}
+	if all := paused[0] + paused[1] + paused[2]; all < time.Minute || all > maxRateWait {
+		t.Errorf("the last send comes %v after the first, want between a minute and %v", all, maxRateWait)
+	}
+	if n.calls != maxSends || len(n.got) != 0 {
+		t.Errorf("%d sends, want %d and no more", n.calls, maxSends)
+	}
+	if all := strings.Join(logged, "\n"); !strings.Contains(all, "gave up on blocked core/t1 after 4 tries") {
+		t.Errorf("log = %q, want it to say the notification was given up", all)
+	}
+}
+
+// While Telegram fails, a send may also not leave at all. Each failure is
+// judged by itself.
+func TestAFailureOfTelegramAndThenNoRouteIsStillSentAgain(t *testing.T) {
+	unsent := &notify.NotSent{Err: errors.New("no route to host")}
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{down(), unsent}}
+	var paused []time.Duration
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(string, ...any) {},
+		sleep:   func(_ context.Context, d time.Duration) error { paused = append(paused, d); return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != 3 || len(n.got) != 1 {
+		t.Errorf("%d sends, %d arrived; want the third send to arrive", n.calls, len(n.got))
+	}
+	if want := []time.Duration{downPause, 2 * unsentPause}; !slices.Equal(paused, want) {
+		t.Errorf("waited %v, want %v", paused, want)
+	}
+}
+
+// A send that got no answer in time may have arrived as well as not. After
+// a failure of Telegram and then such a silence, it is not sent again.
+func TestAFailureOfTelegramAndThenNoAnswerEndsTheTries(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{down(), errors.New("api.telegram.org: context deadline exceeded")}}
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(string, ...any) {},
+		sleep:   func(context.Context, time.Duration) error { return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if n.calls != 2 || len(n.got) != 0 {
+		t.Errorf("%d sends, %d arrived; want two sends and nothing", n.calls, len(n.got))
+	}
+}
+
+// botAPI is a Bot API that answers the first calls of a method with a
+// status of its own choosing, and every later one as Telegram does.
+type botAPI struct {
+	mu     sync.Mutex
+	fail   int // how many calls still fail
+	status int
+	calls  []string
+}
+
+func (b *botAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+	if b.fail > 0 {
+		b.fail--
+		w.WriteHeader(b.status)
+		_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"Bad Gateway"}`, b.status)
+		return
+	}
+	_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":7}}`)
+}
+
+func (b *botAPI) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.calls)
+}
+
+// The watcher and the bot together, against a Bot API that answers 502
+// once: the prompt arrives with the second request and can be answered.
+func TestAPromptThatTelegramAnswersWith502ArrivesOnTheNextTry(t *testing.T) {
+	api := &botAPI{fail: 1, status: http.StatusBadGateway}
+	s := httptest.NewServer(api)
+	defer s.Close()
+	bot := &notify.Telegram{Token: "x", ChatID: "1", API: s.URL, Plain: true}
+	var got []Delivery
+	var paused []time.Duration
+	w := &Watcher{
+		Targets: []Target{{Notifier: bot, Wants: func(string) bool { return true }}},
+		OnSent:  func(d Delivery) { got = append(got, d) },
+		Logf:    func(string, ...any) {},
+		sleep:   func(_ context.Context, d time.Duration) error { paused = append(paused, d); return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+	if api.count() != 2 || len(got) != 1 || got[0].Sent.ID != "7" {
+		t.Fatalf("%d requests, deliveries %+v; want two requests and message 7 delivered", api.count(), got)
+	}
+	if !slices.Equal(paused, []time.Duration{downPause}) {
+		t.Errorf("waited %v, want once for %v", paused, downPause)
+	}
+}
+
+// Only Telegram is sent to again. What a second message does at another
+// service, a webhook above all, is not known.
+func TestA502OfAnotherServiceIsNotSentAgain(t *testing.T) {
+	api := &botAPI{fail: 9, status: http.StatusBadGateway}
+	s := httptest.NewServer(api)
+	defer s.Close()
+	for _, n := range []notify.Notifier{&notify.Webhook{URL: s.URL}, &notify.Ntfy{Server: s.URL, Topic: "t"}, &notify.Discord{URL: s.URL}} {
+		before := api.count()
+		w := &Watcher{
+			Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+			Logf:    func(string, ...any) {},
+			sleep:   func(context.Context, time.Duration) error { return nil },
+		}
+		w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 1)
+		if sent := api.count() - before; sent != 1 {
+			t.Errorf("%s: %d requests, want one", n.Name(), sent)
 		}
 	}
 }
