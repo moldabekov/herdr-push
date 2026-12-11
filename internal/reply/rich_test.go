@@ -274,7 +274,8 @@ func TestReadShowsTheRichLayout(t *testing.T) {
 	}
 }
 
-func TestReadOfAnAgentThatDoesNotWaitShowsItsScreenWithoutButtons(t *testing.T) {
+// It has no button that presses a key: only Input, which asks for text.
+func TestReadOfAnAgentThatDoesNotWaitShowsItsScreenWithoutChoices(t *testing.T) {
 	g := newRichRig(t)
 	note := g.asks(askLs)
 	g.becomes("working")
@@ -284,8 +285,8 @@ func TestReadOfAnAgentThatDoesNotWaitShowsItsScreenWithoutButtons(t *testing.T) 
 	if !strings.HasPrefix(text, "<h3>👀 api / 1 (t7) · claude-code</h3>") || !strings.Contains(text, "<details open>") {
 		t.Errorf("Read sent %q", text)
 	}
-	if g.bot.buttons() != "" || g.bot.last()[filesSent] != float64(1) {
-		t.Errorf("buttons %q, files %v; want a picture and nothing to press", g.bot.buttons(), g.bot.last()[filesSent])
+	if g.bot.buttons() != notify.DataInput || g.bot.last()[filesSent] != float64(1) {
+		t.Errorf("buttons %q, files %v; want a picture and Input alone", g.bot.buttons(), g.bot.last()[filesSent])
 	}
 }
 
@@ -298,7 +299,7 @@ func TestALookCanBeRepliedToAndNeverAnswersAPrompt(t *testing.T) {
 		g.backend.show("All tests pass.")
 		g.do(msg(1, 123, "/read", note))
 		look := g.bot.lastID()
-		if look == note || g.bot.buttons() != "" {
+		if look == note || g.bot.buttons() != notify.DataInput {
 			t.Fatalf("Read sent no message of its own, or one with buttons %q", g.bot.buttons())
 		}
 		g.do(msg(2, 123, "go on", look))

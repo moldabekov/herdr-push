@@ -256,14 +256,33 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 	return l.kept(last.id, answer), true, nil
 }
 
-// rewrite gives a message what a layout shows and takes its buttons away.
-// It returns the rich message Telegram answers with.
+// noButtons is the reply_markup that takes the buttons of a message away.
+func noButtons() map[string]any { return map[string]any{"inline_keyboard": [][]Button{}} }
+
+// DropButtons takes the buttons of a message away. A message that became a
+// finished turn has the buttons of that turn, and a caller who means the
+// ones it had before must not take those: they stay, and ErrRewritten says
+// so. With all, every button goes.
+func (t *Telegram) DropButtons(ctx context.Context, messageID int64, all bool) error {
+	t.edits.Lock()
+	defer t.edits.Unlock()
+	if !all && t.chat.wasRewritten(messageID) {
+		return ErrRewritten
+	}
+	params := map[string]any{"chat_id": t.ChatID, "message_id": messageID, "reply_markup": noButtons()}
+	return t.Call(ctx, methodEditMarkup, params, nil)
+}
+
+// rewrite gives a message what a layout shows, with the buttons of that
+// layout in the place of those it had. It returns the rich message Telegram
+// answers with.
 func (t *Telegram) rewrite(ctx context.Context, id int64, l Layout) (json.RawMessage, error) {
 	rich, files := l.request()
-	params := map[string]any{
-		"chat_id": t.ChatID, "message_id": id, "rich_message": rich,
-		"reply_markup": map[string]any{"inline_keyboard": [][]Button{}},
+	markup := noButtons()
+	if len(l.Rows) > 0 {
+		markup = map[string]any{"inline_keyboard": l.Rows}
 	}
+	params := map[string]any{"chat_id": t.ChatID, "message_id": id, "rich_message": rich, "reply_markup": markup}
 	var res struct {
 		Rich json.RawMessage `json:"rich_message"`
 	}

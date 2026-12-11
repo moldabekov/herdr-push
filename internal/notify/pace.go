@@ -161,6 +161,7 @@ const (
 	methodSendMessage = "sendMessage"
 	methodSendRich    = "sendRichMessage"
 	methodEditText    = "editMessageText"
+	methodEditMarkup  = "editMessageReplyMarkup"
 )
 
 // send calls a method that posts a message. When Telegram refuses it for
