@@ -66,10 +66,16 @@ func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, rep
 	}
 	// What is told about a terminal goes into its topic from here on.
 	bot.Threads, bot.Lost = keeper.Thread, keeper.Lost
+	// The keeper is told also when nothing is started any more: then it
+	// removes the messages with the start buttons that an earlier run left.
+	keeper.Starter, keeper.Offers = bot, strings.Join(bot.Start, "\n")
 	if replies != nil {
 		replies.Topics = keeper
 	}
 	log.Printf("topics on for chat %s: one for every terminal of the herdr window, remembered in %s", n.ChatID, store.Path)
+	if len(bot.Start) > 0 {
+		log.Printf("topics: the topic of a terminal without an agent gets buttons that start %s there", strings.Join(bot.Start, ", "))
+	}
 	go keeper.Run(ctx)
 }
 

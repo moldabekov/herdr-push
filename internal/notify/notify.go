@@ -462,6 +462,7 @@ type plain struct {
 	thread  int64 // the topic it goes into; mainThread for none
 	rows    [][]Button
 	silent  bool // posted without a sound
+	stays   bool // posted into its topic or not at all, see PostStart
 	// asks opens the reply field of the person, with placeholder in it.
 	// Such a message has no buttons: Telegram takes one or the other.
 	asks        bool
@@ -494,7 +495,13 @@ func (t *Telegram) sendPlain(ctx context.Context, p plain) (int64, error) {
 		params["disable_notification"] = true
 	}
 	var res posted
-	thread, err := t.deliver(ctx, methodSendMessage, params, nil, &res, p.thread)
+	thread, err := p.thread, error(nil)
+	if p.stays {
+		params[paramThread] = p.thread
+		err = topicErr(t.send(ctx, methodSendMessage, params, nil, &res))
+	} else {
+		thread, err = t.deliver(ctx, methodSendMessage, params, nil, &res, p.thread)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -581,12 +588,18 @@ const (
 // a sound, and returns its id. It is for the topic of a terminal in which
 // no agent runs: there it is the way to start one. Like every message of
 // the bot it counts as the last one of its topic.
+//
+// Its buttons find their terminal by the topic, so it is posted there or
+// not at all: a topic that is gone is ErrNoTopic.
 func (t *Telegram) PostStart(ctx context.Context, thread int64) (int64, error) {
-	if len(t.Start) == 0 {
+	switch {
+	case len(t.Start) == 0:
 		return 0, errors.New("telegram: no commands to start (start in the config)")
+	case thread == mainThread:
+		return 0, errors.New("telegram: the message with the start buttons belongs in a topic")
 	}
 	rows := append(StartRows(t.Start), []Button{readButton()})
-	return t.sendPlain(ctx, plain{text: startMessage, thread: thread, rows: rows, silent: true})
+	return t.sendPlain(ctx, plain{text: startMessage, thread: thread, rows: rows, silent: true, stays: true})
 }
 
 // Started posts, into a topic, that a command was typed into the shell of

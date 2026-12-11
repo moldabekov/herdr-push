@@ -21,11 +21,12 @@ import (
 // fakeBot is the Telegram side of a keeper: it records what it is asked and
 // hands out threads from 101 on.
 type fakeBot struct {
-	mu     sync.Mutex
-	calls  []string
-	thread int64
-	fail   []error           // what the next calls answer, in order; nil works
-	during func(call string) // runs inside a call
+	mu      sync.Mutex
+	calls   []string
+	thread  int64
+	message int64             // the start message posted last
+	fail    []error           // what the next calls answer, in order; nil works
+	during  func(call string) // runs inside a call
 }
 
 func (b *fakeBot) call(format string, args ...any) error {

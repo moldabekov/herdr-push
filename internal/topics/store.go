@@ -21,6 +21,10 @@ type Topic struct {
 	ID     string `json:"id"`     // the terminal, see herdr.Terminal.ID
 	Thread int64  `json:"thread"` // the topic, as Telegram names it
 	Name   string `json:"name"`   // its name, as Telegram has it
+	// Card is the message with the start buttons in the topic, 0 when it
+	// has none, and Offers the commands that message offers, one a line.
+	Card   int64  `json:"card,omitempty"`
+	Offers string `json:"offers,omitempty"`
 }
 
 // State is what herdr-push has to remember of a chat with topics.

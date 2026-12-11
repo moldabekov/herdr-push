@@ -234,3 +234,26 @@ func TestTheStartedMessageHasInputAndRead(t *testing.T) {
 		t.Errorf("it reads %q, want the command and the place, escaped", text)
 	}
 }
+
+// A message about an agent is never dropped for want of a topic: it goes
+// outside the topics. The start message belongs to its topic. When that is
+// gone it is not posted at all, and the caller hears that the topic is gone.
+func TestTheStartMessageDoesNotLeaveATopicThatIsGone(t *testing.T) {
+	bot, api := richly(t)
+	lost := inTopics(bot)
+	bot.Start = []string{"claude"}
+	goneOnce(api, methodSendMessage)
+	id, err := bot.PostStart(context.Background(), topicOfT4)
+	if !errors.Is(err, ErrNoTopic) || id != 0 {
+		t.Errorf("PostStart = %d, %v; want that the topic does not exist", id, err)
+	}
+	if n := api.count(methodSendMessage); n != 1 {
+		t.Errorf("the message was sent %d times, want once and not again outside the topics", n)
+	}
+	if len(*lost) != 0 {
+		t.Errorf("the topics %v were reported as lost, want that left to the caller", *lost)
+	}
+	if id, err := bot.PostStart(context.Background(), 0); err == nil || id != 0 {
+		t.Errorf("outside the topics PostStart = %d, %v; want an error", id, err)
+	}
+}
