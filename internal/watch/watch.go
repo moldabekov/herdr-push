@@ -326,6 +326,7 @@ func (w *Watcher) Notify(ctx context.Context, b herdr.Backend, a herdr.Agent, ev
 		Event: event, Source: a.Source, Address: a.Address, App: a.App, Title: a.Title,
 		Where: a.Where, Kind: a.Kind, Msg: a.Msg, Time: w.now().UTC().Format(time.RFC3339),
 		Started: w.turnOf(a.Key()),
+		Rev:     rev,
 	}
 	short, tall, full := w.screens(ctx, b, a, event)
 	// Decided as late as can be: at a start herdr lists the agents one by

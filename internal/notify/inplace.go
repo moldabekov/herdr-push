@@ -41,10 +41,16 @@ const (
 // in, to answer one where it is.
 const keepThreads = 1000
 
+// ErrOutdated is the error of a finished turn that is older than what the
+// chat already shows of its agent, see finish. It is not told, and telling
+// it later gets the same answer.
+var ErrOutdated = errors.New("its agent has told of something newer since, so the finished turn is not told")
+
 // tail is the last message of a thread.
 type tail struct {
 	id     int64
 	agent  string    // the agent a rich message tells about; empty for any other message
+	rev    uint64    // the status of that agent it tells, see Message.Rev; zero when not known
 	chose  string    // what the person chose on it
 	chosen time.Time // when they did
 }
@@ -61,7 +67,7 @@ type chat struct {
 
 // add notes a message of a thread. Updates may come late, so only a message
 // newer than all the bot knows of in its thread becomes the last one there.
-func (c *chat) add(thread, id int64, agent string) {
+func (c *chat) add(thread, id int64, agent string, rev uint64) {
 	if thread == generalThread {
 		thread = mainThread
 	}
@@ -71,7 +77,7 @@ func (c *chat) add(thread, id int64, agent string) {
 		c.last, c.threads = map[int64]tail{}, map[int64]int64{}
 	}
 	if id > c.last[thread].id {
-		c.last[thread] = tail{id: id, agent: agent}
+		c.last[thread] = tail{id: id, agent: agent, rev: rev}
 	}
 	if _, known := c.threads[id]; thread == mainThread || known {
 		return
@@ -114,10 +120,11 @@ func (c *chat) edit(id int64, change func(*tail)) {
 
 // rewrote notes that a message shows a finished turn now. What was chosen
 // on it was told with that turn, and is told with no later one.
-func (c *chat) rewrote(id int64) {
+func (c *chat) rewrote(id int64, rev uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.edit(id, func(last *tail) { last.chose, last.chosen = "", time.Time{} })
+	// The message tells the finished turn from now on.
+	c.edit(id, func(last *tail) { last.chose, last.chosen, last.rev = "", time.Time{}, max(last.rev, rev) })
 	if slices.Contains(c.rewritten, id) {
 		return
 	}
@@ -143,7 +150,7 @@ func agentOf(m Message) string {
 
 // Saw tells the bot of a message in its chat that it did not send itself,
 // and of the topic it is in: 0 for none.
-func (t *Telegram) Saw(thread, messageID int64) { t.chat.add(thread, messageID, "") }
+func (t *Telegram) Saw(thread, messageID int64) { t.chat.add(thread, messageID, "", 0) }
 
 // Chose notes what the person chose on a message, as the line that says so.
 // A finished turn that is written into that message ends with it.
@@ -242,6 +249,9 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 	if !ok {
 		return Sent{}, false, nil // something came meanwhile
 	}
+	if outdated(m, last) {
+		return Sent{}, true, ErrOutdated
+	}
 	l.Body = strings.TrimSuffix(l.Body, l.footer) + choice(last, m) + l.footer
 	answer, err := t.rewrite(ctx, last.id, l)
 	var refusal *Rejected
@@ -252,7 +262,7 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 	if err != nil {
 		return Sent{}, true, err
 	}
-	t.chat.rewrote(last.id)
+	t.chat.rewrote(last.id, m.Rev)
 	// A changed message makes no sound and stays where it is. The log is
 	// where to see that a turn was told this way.
 	t.logf("telegram: the finished turn of %s is written into message %d", agent, last.id)
@@ -260,6 +270,18 @@ func (t *Telegram) finish(ctx context.Context, m Message) (sent Sent, told bool,
 }
 
 // noButtons is the reply_markup that takes the buttons of a message away.
+// outdated reports whether a finished turn is older than what the last
+// message of its agent tells. A notification can arrive late: Telegram made
+// it wait, or it was sent again. The agent may ask something new meanwhile,
+// and the turn must not be written into that prompt, whose choices would go
+// while the agent still waits.
+//
+// A message as new as the turn takes it: a look that was taken after the
+// turn ended. A turn without a revision is told as before there were any.
+func outdated(m Message, last tail) bool {
+	return m.Rev != 0 && last.rev > m.Rev
+}
+
 func noButtons() map[string]any { return map[string]any{"inline_keyboard": [][]Button{}} }
 
 // DropButtons takes the buttons of a message away. A message that became a

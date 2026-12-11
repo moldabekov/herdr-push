@@ -1405,3 +1405,33 @@ func TestA502OfAnotherServiceIsNotSentAgain(t *testing.T) {
 		}
 	}
 }
+
+// The bot refuses a finished turn that is older than what the chat shows
+// of its agent. Sending it again would get the same answer.
+func TestAFinishedTurnTheBotCallsOutdatedIsNotSentAgain(t *testing.T) {
+	n := &flaky{fakeNotifier: fakeNotifier{name: "bot"}, errs: []error{notify.ErrOutdated}}
+	var logged []string
+	w := &Watcher{
+		Targets: []Target{{Notifier: n, Wants: func(string) bool { return true }}},
+		Logf:    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+		sleep:   func(context.Context, time.Duration) error { return nil },
+	}
+	w.Notify(context.Background(), nil, agent("t1", "done"), "done", 3)
+	if n.calls != 1 || len(n.got) != 0 {
+		t.Errorf("%d sends, %d arrived; want one send and nothing", n.calls, len(n.got))
+	}
+	if all := strings.Join(logged, "\n"); !strings.Contains(all, "bot: done core/t1: its agent has told of something newer since") || strings.Contains(all, "again") {
+		t.Errorf("log = %q, want the refusal and no word of sending again", all)
+	}
+}
+
+// A message says which status of its agent it tells, so that the bot can
+// tell an old turn from a newer prompt.
+func TestANotificationCarriesItsRevisionInTheMessage(t *testing.T) {
+	all := &fakeNotifier{name: "all"}
+	w := &Watcher{Targets: []Target{{Notifier: all, Wants: func(string) bool { return true }}}, Logf: func(string, ...any) {}}
+	w.Notify(context.Background(), nil, agent("t1", "blocked"), "blocked", 4)
+	if len(all.got) != 1 || all.got[0].Rev != 4 {
+		t.Errorf("messages %+v, want one with revision 4", all.got)
+	}
+}

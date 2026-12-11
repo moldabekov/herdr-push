@@ -56,6 +56,7 @@ type Layout struct {
 	picture string // the part of Body that shows the picture
 	footer  string // the end of Body, which says how to answer
 	agent   string // the agent it tells about
+	rev     uint64 // the status of that agent it tells, see Message.Rev
 	thread  int64  // the topic it goes into; mainThread for none
 }
 
@@ -82,7 +83,7 @@ func (t *Telegram) Layout(m Message, answers bool) Layout {
 	if m.Full != "" {
 		v = screen.Read(m.App, m.Full, asks)
 	}
-	l := Layout{Heading: Heading(m.Headline()), Silent: m.Event == "done", agent: agentOf(m)}
+	l := Layout{Heading: Heading(m.Headline()), Silent: m.Event == "done", agent: agentOf(m), rev: m.Rev}
 	question := richQuestion(m, p, asks)
 	// A message that shows what is asked need not repeat herdr's line about it.
 	shown := asks && v.Known && (v.Body != "" || question != "")
@@ -313,7 +314,7 @@ func (t *Telegram) SendRich(ctx context.Context, l Layout, replyTo int64) (Sent,
 	if err != nil {
 		return Sent{}, err
 	}
-	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, l.agent)
+	t.chat.add(cmp.Or(res.Thread, thread), res.MessageID, l.agent, l.rev)
 	return l.kept(res.MessageID, res.Rich), nil
 }
 
