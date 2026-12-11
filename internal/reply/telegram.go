@@ -693,6 +693,7 @@ func (t *Telegram) tapInput(ctx context.Context, c *callback, s seen) {
 	}
 	t.question(id, s.agent.Key())
 	t.answerTap(ctx, c, "")
+	t.logf("telegram: input asked -> %s", s.agent.Key())
 }
 
 // read returns the agent's screen, tall enough to show a prompt.
