@@ -1509,3 +1509,48 @@ func TestTheButtonsOfAMessageWhoseAgentIsGoneAllGo(t *testing.T) {
 		t.Errorf("the buttons of %v were taken away, want those of message %d", dropped[before:], note)
 	}
 }
+
+// What is written to the question of Input is text for the agent, whole. A
+// line that begins like a command of the bot is such text too: /help and
+// /agents are commands of the agents themselves.
+func TestAReplyToTheQuestionOfInputIsSentThoughItBeginsLikeACommand(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	g.do(tap(1, 123, notify.DataInput, told))
+	question := g.bot.lastID()
+	g.do(
+		msg(2, 123, "/help", question),
+		msg(3, 123, "/agents", question),
+		msg(4, 123, "/keys esc", question),
+		msg(5, 123, "/read", question),
+		msg(6, 123, "/type@my_bot yes", question),
+	)
+	if sends, keys := g.backend.typed(); sends != "t7: /help|t7: /agents|t7: /keys esc|t7: /read|t7: /type@my_bot yes" || keys != "" {
+		t.Errorf("sends = %q, keys = %q; want every line sent as it was written and no key pressed", sends, keys)
+	}
+	// A reply to a notification is read as before.
+	before := g.bot.lastID()
+	g.do(msg(7, 123, "/keys esc", told), msg(8, 123, "/agents", told))
+	if sends, keys := g.backend.typed(); !strings.HasSuffix(sends, "yes") || keys != "t7: esc" || g.bot.lastID() == before {
+		t.Errorf("sends = %q, keys = %q; want the commands in a reply to a notification obeyed", sends, keys)
+	}
+}
+
+// The bot forgets a question with the message it is.
+func TestAQuestionOfInputIsForgottenWithItsMessage(t *testing.T) {
+	g := newRig(t)
+	g.asks(askLs)
+	told := g.finishes()
+	g.do(tap(1, 123, notify.DataInput, told))
+	question := g.bot.lastID()
+	for id := int64(1); id <= keepTargets; id++ {
+		g.r.Remember(10_000+id, "core/t7")
+	}
+	g.r.mu.Lock()
+	left := len(g.r.asked)
+	g.r.mu.Unlock()
+	if _, known := g.r.target(question); known || left != 0 {
+		t.Errorf("the question is still known (%v), or %d questions are still marked", known, left)
+	}
+}

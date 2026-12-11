@@ -48,6 +48,7 @@ type Telegram struct {
 	mu      sync.Mutex
 	targets map[int64]string // message id -> agent key
 	kept    map[int64]rich   // message id -> what its heading is changed with
+	asked   map[int64]bool   // the messages that are a question of Input
 	order   []int64
 	live    map[string]view // agent key -> the message that may answer it
 	bg      sync.WaitGroup  // changes of messages that nobody waits for
@@ -118,8 +119,31 @@ func (t *Telegram) remember(messageID int64, key string, r rich) {
 	for len(t.order) > keepTargets {
 		delete(t.targets, t.order[0])
 		delete(t.kept, t.order[0])
+		delete(t.asked, t.order[0])
 		t.order = t.order[1:]
 	}
+}
+
+// question remembers a message that asks for text to send an agent, see
+// tapInput. A reply to it is that text, whatever it begins with.
+func (t *Telegram) question(messageID int64, key string) {
+	t.mu.Lock()
+	if t.asked == nil {
+		t.asked = map[int64]bool{}
+	}
+	t.asked[messageID] = true
+	t.mu.Unlock()
+	t.remember(messageID, key, rich{}) // which forgets the mark with the message
+}
+
+// wasAsked reports whether a message is a reply to a question of Input.
+func (t *Telegram) wasAsked(m *message) bool {
+	if m.ReplyToMessage == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.asked[m.ReplyToMessage.MessageID]
 }
 
 // What a message's heading says once it can answer nothing more.
@@ -639,7 +663,7 @@ func (t *Telegram) unbutton(ctx context.Context, messageID int64, all bool) {
 // What the question of Input says, and what the reply field shows while it
 // is empty.
 const (
-	askForText  = "✏️ Reply to this message with your text for <b>%s</b>. It is typed in whole, and Enter is pressed."
+	askForText  = "✏️ Reply to this message with your text for <b>%s</b>. It is typed in as you write it, also a line that begins with a slash, and Enter is pressed."
 	askingField = "Text for %s"
 	asksNow     = "It asks something now. See the new message."
 )
@@ -667,7 +691,7 @@ func (t *Telegram) tapInput(ctx context.Context, c *callback, s seen) {
 		t.answerTap(ctx, c, "Couldn't ask for your text. Reply to the message instead.")
 		return
 	}
-	t.Remember(id, s.agent.Key())
+	t.question(id, s.agent.Key())
 	t.answerTap(ctx, c, "")
 }
 
@@ -950,6 +974,11 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 	}
 	cmd, arg, _ := strings.Cut(text, " ")
 	cmd = strings.SplitN(cmd, "@", 2)[0] // /keys@my_bot
+	if t.wasAsked(m) {
+		// What is written to the question of Input is text for the agent,
+		// whole: /help and /agents are commands of the agents too.
+		cmd = ""
+	}
 	switch cmd {
 	case "/start", "/help":
 		t.say(ctx, m.MessageID, help)
@@ -958,21 +987,11 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 		t.say(ctx, m.MessageID, t.list())
 		return
 	}
-	if m.ReplyToMessage == nil {
-		t.say(ctx, m.MessageID, "Reply to a notification to answer that agent. /help shows what else works.")
-		return
-	}
-	key, ok := t.target(m.ReplyToMessage.MessageID)
+	r, ok := t.answered(ctx, m)
 	if !ok {
-		t.say(ctx, m.MessageID, "I don't know which agent that message was about (it may be older than this herdr-push run). Reply to a newer notification.")
 		return
 	}
-	s, ok := t.find(key)
-	if !ok {
-		t.say(ctx, m.MessageID, "That agent is gone.")
-		return
-	}
-	r := answer{id: m.MessageID, note: m.ReplyToMessage.MessageID, s: s}
+	s := r.s
 	// Looking is allowed for every agent a notification came from. Acting
 	// is not: a reply acts only on the machines that are listed.
 	if cmd != "/read" && !t.Bot.Answers(s.agent.Address) {
@@ -989,6 +1008,26 @@ func (t *Telegram) handle(ctx context.Context, m *message) {
 	default:
 		t.plain(ctx, r, text)
 	}
+}
+
+// answered finds the agent a message answers, by the message it replies
+// to. It tells the person when there is none.
+func (t *Telegram) answered(ctx context.Context, m *message) (answer, bool) {
+	if m.ReplyToMessage == nil {
+		t.say(ctx, m.MessageID, "Reply to a notification to answer that agent. /help shows what else works.")
+		return answer{}, false
+	}
+	key, ok := t.target(m.ReplyToMessage.MessageID)
+	if !ok {
+		t.say(ctx, m.MessageID, "I don't know which agent that message was about (it may be older than this herdr-push run). Reply to a newer notification.")
+		return answer{}, false
+	}
+	s, ok := t.find(key)
+	if !ok {
+		t.say(ctx, m.MessageID, "That agent is gone.")
+		return answer{}, false
+	}
+	return answer{id: m.MessageID, note: m.ReplyToMessage.MessageID, s: s}, true
 }
 
 // refused tells the person why a reply did nothing, when err says it did
