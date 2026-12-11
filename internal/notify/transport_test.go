@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -317,5 +318,107 @@ func TestAFailureOfAnotherServiceIsNotUnavailable(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "HTTP 502") {
 			t.Errorf("%s: the error reads %q, want it to name the status", n.Name(), err)
 		}
+	}
+}
+
+// hangsUp is a Bot API that takes a request whole and ends the connection
+// without a word: what a person sees of a link that carries requests and
+// loses the answers.
+func hangsUp(t *testing.T) (*Telegram, *atomic.Int32) {
+	t.Helper()
+	taken := &atomic.Int32{}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		taken.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("the connection cannot be taken over: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(s.Close)
+	return &Telegram{Token: testToken, ChatID: "42", API: s.URL}, taken
+}
+
+// A request that left and got no answer may have arrived as well as not.
+// The error says so in a type, for whoever decides what to do about it.
+func TestARequestThatLeftAndGotNoAnswerIsNoAnswer(t *testing.T) {
+	bot, taken := hangsUp(t)
+	err := bot.Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+	var silent *NoAnswer
+	if !errors.As(err, &silent) || silent.Method != "sendRichMessage" || taken.Load() != 1 {
+		t.Fatalf("got %v after %d requests, want NoAnswer for the one request", err, taken.Load())
+	}
+	var unsent *NotSent
+	if errors.As(err, &unsent) {
+		t.Errorf("the request arrived, and the error says it never left: %v", err)
+	}
+	if !strings.HasPrefix(err.Error(), "telegram sendRichMessage: 127.0.0.1") || strings.Contains(err.Error(), testToken) {
+		t.Errorf("the error reads %q, want the method and the host, and no token", err)
+	}
+}
+
+func TestARequestThatRanOutOfTimeAfterItLeftIsNoAnswer(t *testing.T) {
+	gate := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-gate }))
+	defer s.Close()
+	defer close(gate)
+	bot := &Telegram{Token: testToken, ChatID: "42", API: s.URL}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := bot.Call(ctx, "sendRichMessage", map[string]any{"chat_id": "42"}, nil)
+	var silent *NoAnswer
+	if !errors.As(err, &silent) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("got %v, want NoAnswer that wraps the deadline", err)
+	}
+}
+
+// Nothing else is NoAnswer: a request that never left arrived nowhere, and
+// an answer, whatever it says, is an answer.
+func TestOnlyARequestWithoutAnAnswerIsNoAnswer(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	bots := map[string]*Telegram{
+		"never left":        {Token: testToken, ChatID: "42", API: closed.URL},
+		"a refusal":         answering(t, http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request"}`),
+		"sending too much":  answering(t, http.StatusTooManyRequests, `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":5}}`),
+		"a failure of its":  answering(t, http.StatusBadGateway, `bad gateway`),
+		"an unreadable one": answering(t, http.StatusOK, `not json`),
+	}
+	for name, bot := range bots {
+		err := bot.Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+		var silent *NoAnswer
+		if err == nil || errors.As(err, &silent) {
+			t.Errorf("%s: got %v, want an error that is not NoAnswer", name, err)
+		}
+	}
+}
+
+// The type is Telegram's, as Unavailable is.
+func TestAnotherServiceThatDoesNotAnswerIsNotNoAnswer(t *testing.T) {
+	bot, _ := hangsUp(t)
+	for _, n := range []Notifier{&Webhook{URL: bot.API}, &Discord{URL: bot.API}, &Ntfy{Server: bot.API, Topic: "t"}} {
+		_, err := n.Send(context.Background(), blocked)
+		var silent *NoAnswer
+		if err == nil || errors.As(err, &silent) {
+			t.Errorf("%s: got %v, want an error that is not NoAnswer", n.Name(), err)
+		}
+	}
+}
+
+// An answer that breaks off halfway is an answer: Telegram took the request
+// and said so with its status. Sending that message again would show it
+// twice for certain, so this failure is not NoAnswer.
+func TestAnAnswerThatBreaksOffIsNotNoAnswer(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "500")
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_`)
+	}))
+	defer s.Close()
+	err := (&Telegram{Token: testToken, ChatID: "42", API: s.URL}).Call(context.Background(), "sendRichMessage", map[string]any{}, nil)
+	var silent *NoAnswer
+	if err == nil || errors.As(err, &silent) {
+		t.Errorf("got %v, want an error that is not NoAnswer", err)
 	}
 }
