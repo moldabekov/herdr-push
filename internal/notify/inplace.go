@@ -140,9 +140,11 @@ func (c *chat) wasRewritten(id int64) bool {
 	return slices.Contains(c.rewritten, id)
 }
 
-// agentOf names the agent a notification is about.
+// agentOf names the agent a notification is about. The screen of a terminal
+// in which no agent runs is about none: what an agent that runs there later
+// tells is not written into it.
 func agentOf(m Message) string {
-	if m.Address == "" {
+	if m.Address == "" || m.Event == EventTerminal {
 		return ""
 	}
 	return m.Source + "/" + m.Address

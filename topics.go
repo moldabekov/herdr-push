@@ -13,6 +13,7 @@ import (
 	"github.com/yatping/herdr-push/internal/config"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/reply"
 	"github.com/yatping/herdr-push/internal/topics"
 )
 
@@ -40,8 +41,11 @@ func stateOf(n config.Notify, bot *notify.Telegram) *topics.Store {
 // chat of a service that asks for it. It has to run before the backends are
 // followed: the keeper must hear the first list of terminals.
 //
+// The reply side of the service, when it has one, learns which terminal a
+// topic is of.
+//
 // A failure here is logged, and herdr-push notifies on without topics.
-func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, bs []herdr.Backend) {
+func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, replies *reply.Telegram, bs []herdr.Backend) {
 	store := stateOf(n, bot)
 	keeper, err := topics.Open(bot, store, shortHost(os.Hostname()), log.Printf)
 	if err != nil {
@@ -62,6 +66,9 @@ func startTopics(ctx context.Context, n config.Notify, bot *notify.Telegram, bs 
 	}
 	// What is told about a terminal goes into its topic from here on.
 	bot.Threads, bot.Lost = keeper.Thread, keeper.Lost
+	if replies != nil {
+		replies.Topics = keeper
+	}
 	log.Printf("topics on for chat %s: one for every terminal of the herdr window, remembered in %s", n.ChatID, store.Path)
 	go keeper.Run(ctx)
 }

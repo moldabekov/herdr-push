@@ -21,6 +21,7 @@ import (
 	"github.com/yatping/herdr-push/internal/config"
 	"github.com/yatping/herdr-push/internal/herdr"
 	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/yatping/herdr-push/internal/reply"
 	"github.com/yatping/herdr-push/internal/topics"
 )
 
@@ -164,7 +165,7 @@ func TestTopicsFollowTheTerminalsOfTheHerdrApp(t *testing.T) {
 	)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	startTopics(ctx, g.n, g.bot, nil, []herdr.Backend{core})
 	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
 
 	deadline := time.Now().Add(20 * time.Second)
@@ -209,7 +210,7 @@ func TestANotificationGoesIntoTheTopicOfItsTerminal(t *testing.T) {
 	core := &herdr.Core{HC: fakeHC(t, threeTerminals, "sleep 20")}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	startTopics(ctx, g.n, g.bot, nil, []herdr.Backend{core})
 	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
 	if g.bot.Threads == nil || g.bot.Lost == nil {
 		t.Fatal("the bot was not told of the topics")
@@ -242,7 +243,7 @@ func TestTopicsAreOffWithoutTheHerdrApp(t *testing.T) {
 	g := newTopicsRig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTopics(ctx, g.n, g.bot, []herdr.Backend{&herdr.TUI{}})
+	startTopics(ctx, g.n, g.bot, nil, []herdr.Backend{&herdr.TUI{}})
 	time.Sleep(300 * time.Millisecond)
 	if asked := g.api.asked(); len(asked) != 0 {
 		t.Errorf("asked %q of Telegram though no backend lists terminals", asked)
@@ -264,7 +265,7 @@ func TestTopicsAreOffWhenTheStateFileCannotBeRead(t *testing.T) {
 	core := &herdr.Core{HC: "hc"}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTopics(ctx, g.n, g.bot, []herdr.Backend{core})
+	startTopics(ctx, g.n, g.bot, nil, []herdr.Backend{core})
 	time.Sleep(300 * time.Millisecond)
 	if asked := g.api.asked(); len(asked) != 0 || core.Terminals != nil {
 		t.Errorf("topics were started on a state file nobody can read: asked %q", asked)
@@ -274,5 +275,43 @@ func TestTopicsAreOffWhenTheStateFileCannotBeRead(t *testing.T) {
 		if !strings.Contains(g.log.String(), words) {
 			t.Errorf("the log does not say %q: %q", words, g.log)
 		}
+	}
+}
+
+// The reply side is told of the topics too: what is asked in a topic is
+// asked of the terminal that lives there.
+func TestTheReplySideLearnsTheTerminalOfATopic(t *testing.T) {
+	g := newTopicsRig(t)
+	core := &herdr.Core{HC: fakeHC(t, threeTerminals, "sleep 20")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	replies := &reply.Telegram{Bot: g.bot}
+	startTopics(ctx, g.n, g.bot, replies, []herdr.Backend{core})
+	go func() { _ = core.Watch(ctx, func(herdr.Agent, bool) {}) }()
+	if replies.Topics == nil {
+		t.Fatal("the reply side was not told of the topics")
+	}
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if term, ok := replies.Topics.TerminalOf(firstThread); ok {
+			if term.Key() != "core/t1" || term.Program != "zsh" {
+				t.Errorf("topic %d names %+v, want the tab core/t1", firstThread, term)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the topic of the tab never named its terminal; asked %q\nlog:\n%s", g.api.asked(), g.log)
+		}
+	}
+}
+
+// Without topics the reply side reads nothing by a thread.
+func TestTheReplySideLearnsOfNoTopicsThatAreOff(t *testing.T) {
+	g := newTopicsRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	replies := &reply.Telegram{Bot: g.bot}
+	startTopics(ctx, g.n, g.bot, replies, []herdr.Backend{&herdr.TUI{}})
+	if replies.Topics != nil {
+		t.Error("the reply side was told of topics that are off")
 	}
 }
