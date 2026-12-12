@@ -15,7 +15,7 @@ git tag -a v0.X.Y -m v0.X.Y && git push origin v0.X.Y
 GITHUB_TOKEN=$(gh auth token) make release
 ```
 
-GoReleaser publishes the GitHub release: an archive for macOS, Linux and Windows on amd64 and arm64, each with the binary, `LICENSE`, `README.md` and `docs/`, and `checksums.txt`. The token needs `repo` access to this repository. The archives are built on the machine that runs this, not by CI, and they are not signed or notarized.
+GoReleaser publishes the GitHub release: an archive for macOS, Linux and Windows on amd64 and arm64, each with the binary, `LICENSE`, `NOTICE`, `README.md` and `docs/`, and `checksums.txt`. The token needs `repo` access to this repository. The archives are built on the machine that runs this, not by CI, and they are not signed or notarized.
 
 A tag cannot be taken back. The Go module proxy keeps a version once anyone has fetched it, and `go install github.com/moldabekov/herdr-push@latest` gives that code from then on. Tag what was run.
 
