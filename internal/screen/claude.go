@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/yatping/herdr-push/internal/cells"
+	"github.com/moldabekov/herdr-push/internal/cells"
 )
 
 // What Claude Code draws, as of 2.1.340.

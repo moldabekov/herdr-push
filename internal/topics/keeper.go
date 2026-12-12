@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // Bot is what a keeper needs of Telegram. *notify.Telegram is one.

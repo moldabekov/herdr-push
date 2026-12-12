@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // Event decides whether a change from prev to cur is worth telling someone:

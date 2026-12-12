@@ -14,7 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // Config is the whole file.

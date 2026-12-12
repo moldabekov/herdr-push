@@ -1,6 +1,6 @@
 package notify
 
-import "github.com/yatping/herdr-push/internal/herdr"
+import "github.com/moldabekov/herdr-push/internal/herdr"
 
 // noName names an agent of which herdr knows no program.
 const noName = "agent"

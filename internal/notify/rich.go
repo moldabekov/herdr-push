@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yatping/herdr-push/internal/picture"
-	"github.com/yatping/herdr-push/internal/screen"
+	"github.com/moldabekov/herdr-push/internal/picture"
+	"github.com/moldabekov/herdr-push/internal/screen"
 )
 
 // The rich layout: a notification laid out for reading on a phone, in

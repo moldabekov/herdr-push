@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/config"
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
-	"github.com/yatping/herdr-push/internal/reply"
-	"github.com/yatping/herdr-push/internal/watch"
+	"github.com/moldabekov/herdr-push/internal/config"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/reply"
+	"github.com/moldabekov/herdr-push/internal/watch"
 )
 
 // version is set by the release build; `go install` builds read it from the
@@ -104,9 +104,9 @@ func main() {
 	}
 	switch in.cmd {
 	case "init":
-		err = initConfig(in.config)
+		err = initConfig(in.config, os.Stdout)
 	case "test":
-		err = test(in.config)
+		err = test(in.config, os.Stdout)
 	case "watch":
 		err = run(in.config)
 	case "topics":
@@ -125,7 +125,8 @@ func main() {
 	}
 }
 
-func initConfig(path string) error {
+// initConfig writes the starter config, and never over a file that is there.
+func initConfig(path string, out io.Writer) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("%s already exists", path)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -137,8 +138,8 @@ func initConfig(path string) error {
 	if err := os.WriteFile(path, []byte(config.Sample), 0o600); err != nil {
 		return err
 	}
-	fmt.Println("Wrote", path)
-	fmt.Println("Uncomment a [[notify]] service, then run: herdr-push test")
+	fmt.Fprintln(out, "Wrote", path)
+	fmt.Fprintln(out, "Uncomment a [[notify]] service, then run: herdr-push test")
 	return nil
 }
 
@@ -150,7 +151,21 @@ func load(path string) (*config.Config, error) {
 	return c, err
 }
 
-func test(path string) error {
+// telegramAPI is the Bot API that every Telegram service talks to:
+// Telegram's own when it is empty. Only tests set it.
+var telegramAPI string
+
+// notifierOf is what sends the notifications of a service.
+func notifierOf(n config.Notify) notify.Notifier {
+	nt := n.Notifier()
+	if bot, ok := nt.(*notify.Telegram); ok && telegramAPI != "" {
+		bot.API = telegramAPI
+	}
+	return nt
+}
+
+// test sends a test notification to every service and says how each went.
+func test(path string, out io.Writer) error {
 	c, err := load(path)
 	if err != nil {
 		return err
@@ -160,12 +175,12 @@ func test(path string) error {
 	m := notify.Message{Event: "test", Title: "If you can read this, herdr-push can reach you here.", Time: time.Now().UTC().Format(time.RFC3339)}
 	failed := 0
 	for _, n := range c.Notify {
-		nt := n.Notifier()
+		nt := notifierOf(n)
 		if _, err := nt.Send(ctx, m); err != nil {
-			fmt.Printf("✗ %s: %v\n", nt.Name(), err)
+			fmt.Fprintf(out, "✗ %s: %v\n", nt.Name(), err)
 			failed++
 		} else {
-			fmt.Printf("✓ %s\n", nt.Name())
+			fmt.Fprintf(out, "✓ %s\n", nt.Name())
 		}
 	}
 	if failed > 0 {
@@ -207,14 +222,19 @@ func answering(n config.Notify, bot *notify.Telegram, w *watch.Watcher, byName m
 	return r
 }
 
+// run follows herdr and notifies until it is interrupted.
 func run(path string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return follow(ctx, path)
+}
+
+// follow follows herdr and notifies until ctx ends.
+func follow(ctx context.Context, path string) error {
 	c, err := load(path)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	bs, err := backends(ctx, c)
 	if err != nil {
 		return err
@@ -234,7 +254,7 @@ func run(path string) error {
 	var replies *reply.Telegram
 	for _, n := range c.Notify {
 		n := n
-		nt := n.Notifier()
+		nt := notifierOf(n)
 		w.Targets = append(w.Targets, watch.Target{Notifier: nt, Wants: func(ev string) bool { return n.Wants(ev, c.On) }})
 		var answers *reply.Telegram
 		if n.Reply {

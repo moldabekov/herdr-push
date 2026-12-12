@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // fakeBot is the Telegram side of a keeper: it records what it is asked and

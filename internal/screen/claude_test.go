@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/cells"
+	"github.com/moldabekov/herdr-push/internal/cells"
 )
 
 const claude = "claude-code"

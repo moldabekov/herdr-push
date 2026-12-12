@@ -3,7 +3,7 @@ package screen
 import (
 	"strings"
 
-	"github.com/yatping/herdr-push/internal/cells"
+	"github.com/moldabekov/herdr-push/internal/cells"
 )
 
 // Claude Code can show a panel at the right of what it says: a diff, its

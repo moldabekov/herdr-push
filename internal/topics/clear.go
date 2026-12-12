@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // Clearer is what Clear needs of Telegram. *notify.Telegram is one.

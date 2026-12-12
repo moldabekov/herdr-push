@@ -1,0 +1,10 @@
+herdr-push
+https://github.com/moldabekov/herdr-push
+
+This is a modified version of herdr-push by yatping
+(https://github.com/yatping/herdr-push), forked at its release v0.1.0. Like
+the original it is licensed under the Apache License, Version 2.0; see LICENSE.
+
+Most files of the original were changed here, and many were added. The git
+history of this repository records every change, file by file, beginning with
+the commits of the original.
