@@ -1,18 +1,22 @@
 version: 2
 
+# The same build as `make build`: static, stripped, without the paths of the
+# machine that built it, so that a tag gives the same binaries anywhere.
 builds:
   - env: [CGO_ENABLED=0]
     goos: [darwin, linux, windows]
     goarch: [amd64, arm64]
+    flags: [-trimpath]
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -buildid= -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
   - formats: [tar.gz]
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, README.md]
+    files: [LICENSE, README.md, "docs/*.md"]
 
 checksum:
   name_template: checksums.txt
@@ -21,21 +25,3 @@ changelog:
   use: github
   filters:
     exclude: ["^docs:", "^test:", "^ci:"]
-
-homebrew_casks:
-  - name: herdr-push
-    repository:
-      owner: yatping
-      name: homebrew-tap
-    homepage: https://github.com/yatping/herdr-push
-    description: Notifications from herdr agents to Telegram, Discord, Slack, ntfy, Bark or any webhook
-    license: Apache-2.0
-    commit_author:
-      name: yatping
-      email: yatping@users.noreply.github.com
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/herdr-push"]
-          end
