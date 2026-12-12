@@ -113,12 +113,12 @@ For Telegram:
 type = "telegram"
 token = "${TELEGRAM_BOT_TOKEN}"
 chat_id = "123456789"
-reply = true          # answer agents from the chat
-layout = "topics"     # a topic for every terminal; needs reply = true and the herdr app
-start = ["claude"]    # buttons that start an agent in a shell
+reply = true            # optional: answer agents from the chat
+# layout = "topics"     # a topic for every terminal; needs reply = true and the herdr app
+# start = ["claude"]    # with topics: buttons that start an agent in a shell
 ```
 
-Each of the last three lines turns on more. Leave them out from the bottom up: `start` needs `layout = "topics"`, and that needs `reply = true`. The other services are in [docs/services.md](docs/services.md).
+The two commented lines turn on more. Read [Topics](#topics) before you take a `#` away: topics change settings of your bot and delete messages, and `start` lets the chat type a command into your shells. The other services are in [docs/services.md](docs/services.md).
 
 ## Configuration
 
