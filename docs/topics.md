@@ -13,12 +13,12 @@ reply = true
 layout = "topics"
 ```
 
-A topic is named after its terminal, for example `⚠️ api / 1 · claude-code @mbp`:
+A topic is named after its terminal, for example `⚠️ 1 · api / claude-code @mbp`:
 
 - a mark for what its agent tells: ⚠️ it waits for you, ❌ an error, ⏳ at work, ✅ a finished turn. An agent that idles has no mark, and neither has a terminal without an agent.
-- the space and the tab. While two terminals would read alike, say two panes of one tab that run the same program, each also has its address: `api / 1 (t7) · zsh @mbp`. A terminal of which herdr knows no place has its address there.
+- the tab, then the space. The tab comes first because it is what tells the topics of one space apart, and Telegram cuts the end of a long name in its list of topics: `shell · herdr-push check / zsh @mbp` and `htop · herdr-push check / htop @mbp` still differ where the list cuts them. A name too long for Telegram loses the end of the space first. While two terminals would read alike, say two panes of one tab that run the same program, each also has its address: `1 (t7) · api / zsh @mbp`. A terminal of which herdr knows no place has its address there.
 - the agent, or else the program that runs in front, by the name herdr gives it. That name is the system's: Claude Code that herdr does not know as an agent is named by its version number.
-- the machine: its host name up to the first dot. A terminal on another machine has the name herdr gives that machine: a tab on `vps` reads `ops / 1 · bash @vps`.
+- the machine: its host name up to the first dot. A terminal on another machine has the name herdr gives that machine: a tab on `vps` reads `1 · ops / bash @vps`.
 
 The name follows the terminal. It changes once the terminal has read the same way for three seconds, so a quick command in a shell renames nothing, and a topic is renamed once in ten seconds at most.
 
