@@ -195,7 +195,7 @@ The checks do not cover everything. **Telegram sees** every notification, every 
 
 ## Topics
 
-With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split, on this machine and on the others herdr reaches. A topic reads `⚠️ api / 1 · claude-code @mbp`: a mark for what the agent tells, the space and the tab, the program, the machine.
+With `layout = "topics"` the chat with your bot gets a topic for every terminal of the herdr window: every tab, and every pane of a tab that is split, on this machine and on the others herdr reaches. A topic reads `⚠️ 1 · api / claude-code @mbp`: a mark for what the agent tells, the tab, the space, the program, the machine. The tab comes first, so that Telegram, which cuts a long name in its list, still shows which tab of a space a topic is.
 
 - A notification arrives in the topic of its terminal, and you answer it there.
 - `/read` written into a topic shows the terminal of that topic, also where no agent runs.

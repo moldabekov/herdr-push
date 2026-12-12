@@ -16,20 +16,25 @@ var marks = map[string]string{"blocked": "⚠️", "error": "❌", "working": "�
 const (
 	noProgram = "terminal" // names a terminal of which nothing is known to run
 	cutMark   = "…"        // ends a place that was cut
+
+	placeSeparator = " / " // between the space and the tab, as herdr writes where a terminal is
 )
 
 // Name is the name of a terminal's topic, e.g.
-// "⚠️ api / 1 · claude-code @mbp": what its agent tells, where it is, what
-// runs in it, and on which machine. host names this machine. A terminal on
-// another machine is named after that one, as herdr calls it.
+// "⚠️ 1 · api / claude-code @mbp": what its agent tells, its tab, its
+// space, what runs in it, and on which machine. The tab comes first: it is
+// what tells the topics of one space apart, and Telegram cuts the end of a
+// long name in its list. host names this machine. A terminal on another
+// machine is named after that one, as herdr calls it.
 //
 // With address the name also holds the terminal's address, as in
-// "api / 1 (t7) · zsh @mbp", without its machine. It tells apart two
+// "1 (t7) · api / zsh @mbp", without its machine. It tells apart two
 // terminals that read alike otherwise, see Twin. A terminal of which no place
-// is known has its address in the place of it.
+// is known has its address in the place of the tab, and no space.
 //
-// A name longer than Telegram takes loses the end of its place: the address,
-// the program and the machine tell terminals apart, and stay.
+// A name longer than Telegram takes loses the end of its space, and then of
+// its tab: the address, the program and the machine tell terminals apart,
+// and stay.
 func Name(t herdr.Terminal, host string, address bool) string {
 	head := ""
 	if m := marks[t.State]; m != "" {
@@ -42,14 +47,37 @@ func Name(t herdr.Terminal, host string, address bool) string {
 	if !address && t.Where != "" {
 		at = ""
 	}
-	tail := " · " + cmp.Or(t.App, t.Program, noProgram) + " @" + host
-	name := head + notify.Place(t.Where, at) + tail
-	where := []rune(t.Where)
-	for length(name) > notify.TopicNameMax && len(where) > 0 {
-		where = where[:len(where)-1]
-		name = head + notify.Place(string(where)+cutMark, at) + tail
+	tail := cmp.Or(t.App, t.Program, noProgram) + " @" + host
+	named := func(tab, space string) string {
+		if space == "" {
+			return head + notify.Place(tab, at) + " · " + tail
+		}
+		return head + notify.Place(tab, at) + " · " + space + " / " + tail
+	}
+	tab, space := tabAndSpace(t.Where)
+	name := named(tab, space)
+	cutSpace := []rune(space)
+	for length(name) > notify.TopicNameMax && len(cutSpace) > 0 {
+		cutSpace = cutSpace[:len(cutSpace)-1]
+		space = string(cutSpace) + cutMark
+		name = named(tab, space)
+	}
+	cutTab := []rune(tab)
+	for length(name) > notify.TopicNameMax && len(cutTab) > 0 {
+		cutTab = cutTab[:len(cutTab)-1]
+		name = named(string(cutTab)+cutMark, space)
 	}
 	return clip(name, notify.TopicNameMax)
+}
+
+// tabAndSpace splits where a terminal is, "api / 1", into its tab and its
+// space. The tab is what follows the last " / ": a space may have one in
+// its name. A place without one is all tab.
+func tabAndSpace(where string) (tab, space string) {
+	if i := strings.LastIndex(where, placeSeparator); i >= 0 {
+		return where[i+len(placeSeparator):], where[:i]
+	}
+	return where, ""
 }
 
 // Twin returns what the topics of two terminals share when they would read

@@ -68,7 +68,7 @@ func (g *rig) cardOf(id string) (int64, string) {
 func TestATerminalWithoutAnAgentGetsTheStartMessage(t *testing.T) {
 	g := offering(t)
 	g.k.Seen(tab("t7", 1, "api / 1"))
-	same(t, "at once", g.settle(), []string{"create api / 1 · zsh @mbp"})
+	same(t, "at once", g.settle(), []string{"create 1 · api / zsh @mbp"})
 	g.later(settleFor - time.Second)
 	same(t, "before it has settled", g.settle(), nil)
 	g.later(time.Second)
@@ -82,13 +82,13 @@ func TestATerminalWithoutAnAgentGetsTheStartMessage(t *testing.T) {
 func TestATerminalWithAnAgentGetsNoStartMessage(t *testing.T) {
 	g := offering(t)
 	g.k.Seen(withAgent(tab("t7", 1, "api / 1"), "idle"))
-	same(t, "asked", g.allDue(), []string{"create api / 1 · claude-code @mbp"})
+	same(t, "asked", g.allDue(), []string{"create 1 · api / claude-code @mbp"})
 	// Whatever reports a status there counts as one, named or not.
 	state, app := tab("t8", 2, "api / 2"), tab("t9", 3, "api / 3")
 	state.State, app.App = "working", "pi"
 	g.k.Seen(state)
 	g.k.Seen(app)
-	same(t, "a status alone, an app alone", g.allDue(), []string{"create ⏳ api / 2 · zsh @mbp", "create api / 3 · pi @mbp"})
+	same(t, "a status alone, an app alone", g.allDue(), []string{"create ⏳ 2 · api / zsh @mbp", "create 3 · api / pi @mbp"})
 }
 
 // A keeper that offers nothing, and one that was given no way to post,
@@ -97,10 +97,10 @@ func TestWithoutCommandsThereIsNoStartMessage(t *testing.T) {
 	g := offering(t)
 	g.k.Offers = ""
 	g.k.Seen(tab("t7", 1, "api / 1"))
-	same(t, "nothing offered", g.allDue(), []string{"create api / 1 · zsh @mbp"})
+	same(t, "nothing offered", g.allDue(), []string{"create 1 · api / zsh @mbp"})
 	g = newRig(t)
 	g.k.Seen(tab("t7", 1, "api / 1"))
-	same(t, "no way to post", g.allDue(), []string{"create api / 1 · zsh @mbp"})
+	same(t, "no way to post", g.allDue(), []string{"create 1 · api / zsh @mbp"})
 }
 
 // A start acts only on the machines replies are on for, so the terminal of
@@ -108,7 +108,7 @@ func TestWithoutCommandsThereIsNoStartMessage(t *testing.T) {
 func TestNoStartMessageWhereAStartMayNotAct(t *testing.T) {
 	g := offering(t)
 	g.k.Seen(tab("vps/t3", 1, "ops / 1"))
-	same(t, "asked", g.allDue(), []string{"create ops / 1 · zsh @vps"})
+	same(t, "asked", g.allDue(), []string{"create 1 · ops / zsh @vps"})
 }
 
 // When an agent comes up the message has done its work and goes, without
@@ -152,8 +152,8 @@ func contains(calls []string, call string) bool {
 // there for a terminal with an agent goes.
 func TestAfterARestartTheStartMessageIsKeptOrRemovedAsTheTerminalIs(t *testing.T) {
 	stored := []Topic{
-		{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp", Card: 61, Offers: "claude"},
-		{ID: "core/t8@2", Thread: 78, Name: "api / 2 · claude-code @mbp", Card: 62, Offers: "claude"},
+		{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp", Card: 61, Offers: "claude"},
+		{ID: "core/t8@2", Thread: 78, Name: "2 · api / claude-code @mbp", Card: 62, Offers: "claude"},
 	}
 	g := offering(t, stored...)
 	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), withAgent(tab("t8", 2, "api / 2"), "idle")})
@@ -163,7 +163,7 @@ func TestAfterARestartTheStartMessageIsKeptOrRemovedAsTheTerminalIs(t *testing.T
 // A message from before the commands changed offers the wrong ones. It is
 // replaced.
 func TestTheStartMessageIsReplacedWhenTheCommandsChange(t *testing.T) {
-	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp", Card: 61, Offers: "claude"})
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp", Card: 61, Offers: "claude"})
 	g.k.Offers = "claude\ncodex"
 	g.k.Seen(tab("t7", 1, "api / 1"))
 	same(t, "asked", g.allDue(), []string{"uncard 61", "card 77"})
@@ -174,7 +174,7 @@ func TestTheStartMessageIsReplacedWhenTheCommandsChange(t *testing.T) {
 
 // With start taken out of the config, the messages go.
 func TestTheStartMessageGoesWhenNothingIsOfferedAnyMore(t *testing.T) {
-	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp", Card: 61, Offers: "claude"})
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp", Card: 61, Offers: "claude"})
 	g.k.Offers = ""
 	g.k.Seen(tab("t7", 1, "api / 1"))
 	same(t, "asked", g.allDue(), []string{"uncard 61"})
@@ -185,8 +185,8 @@ func TestTheStartMessageGoesWhenNothingIsOfferedAnyMore(t *testing.T) {
 // topic.
 func TestTheStartMessageOfATerminalThatIsNotSeenOrHasEndedIsLeftAlone(t *testing.T) {
 	g := offering(t,
-		Topic{ID: "core/t5@1", Thread: 75, Name: "api / 5 · zsh @mbp"},
-		Topic{ID: "core/t6@1", Thread: 76, Name: "api / 6 · zsh @mbp", Card: 61, Offers: "codex"})
+		Topic{ID: "core/t5@1", Thread: 75, Name: "5 · api / zsh @mbp"},
+		Topic{ID: "core/t6@1", Thread: 76, Name: "6 · api / zsh @mbp", Card: 61, Offers: "codex"})
 	g.later(settleFor)
 	same(t, "not seen", g.allDue(), nil)
 	g = offering(t)
@@ -204,14 +204,14 @@ func TestTheStartMessageComesAfterEverythingAboutTheTopics(t *testing.T) {
 	g.settle()
 	g.later(settleFor)
 	g.k.Seen(tab("t8", 2, "api / 2"))
-	same(t, "asked", g.settle(), []string{"create api / 2 · zsh @mbp", "card 101"})
+	same(t, "asked", g.settle(), []string{"create 2 · api / zsh @mbp", "card 101"})
 }
 
 // Two messages are not posted in one breath.
 func TestStartMessagesArePostedApart(t *testing.T) {
 	g := offering(t,
-		Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp"},
-		Topic{ID: "core/t8@2", Thread: 78, Name: "api / 2 · zsh @mbp"})
+		Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp"},
+		Topic{ID: "core/t8@2", Thread: 78, Name: "2 · api / zsh @mbp"})
 	g.k.Listed("core", []herdr.Terminal{tab("t7", 1, "api / 1"), tab("t8", 2, "api / 2")})
 	g.later(settleFor)
 	same(t, "at once", g.settle(), []string{"card 77"})
@@ -244,7 +244,7 @@ func TestAStartMessageThatFailsDoesNotHoldTheTopicsBack(t *testing.T) {
 			same(t, "asked", g.settle(), []string{"card 101"})
 			g.k.Seen(tab("t8", 2, "api / 2"))
 			g.k.Ended("core", "t7")
-			same(t, "the topics go on", g.settle(), []string{"delete 101", "create api / 2 · zsh @mbp"})
+			same(t, "the topics go on", g.settle(), []string{"delete 101", "create 2 · api / zsh @mbp"})
 			if !strings.Contains(g.log(), "start message") {
 				t.Errorf("the failure was not logged: %q", g.log())
 			}
@@ -265,7 +265,7 @@ func TestAStartMessageThatFailsDoesNotHoldTheTopicsBack(t *testing.T) {
 // One it refuses to delete is forgotten: its buttons check the terminal
 // before they act, so it does no harm where it stands.
 func TestAStartMessageThatCannotBeDeletedIsForgotten(t *testing.T) {
-	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · claude-code @mbp", Card: 61, Offers: "claude"})
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / claude-code @mbp", Card: 61, Offers: "claude"})
 	g.bot.fail = []error{refusal("deleteMessage")}
 	g.k.Seen(withAgent(tab("t7", 1, "api / 1"), "idle"))
 	same(t, "asked", g.allDue(), []string{"uncard 61"})
@@ -280,10 +280,10 @@ func TestAStartMessageThatCannotBeDeletedIsForgotten(t *testing.T) {
 // A message for a topic that someone deleted finds no topic. The terminal
 // lives, so it gets a new topic, and the message goes there.
 func TestAStartMessageForATopicThatIsGoneMakesTheTopicAgain(t *testing.T) {
-	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp"})
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp"})
 	g.bot.fail = []error{fmt.Errorf("%w: thread not found", notify.ErrNoTopic)}
 	g.k.Seen(tab("t7", 1, "api / 1"))
-	same(t, "asked", g.allDue(), []string{"card 77", "create api / 1 · zsh @mbp", "card 101"})
+	same(t, "asked", g.allDue(), []string{"card 77", "create 1 · api / zsh @mbp", "card 101"})
 }
 
 // A topic that is lost takes its message with it: the new topic gets a new
@@ -293,7 +293,7 @@ func TestALostTopicTakesItsStartMessageWithIt(t *testing.T) {
 	g.k.Seen(tab("t7", 1, "api / 1"))
 	g.allDue()
 	g.k.Lost(101)
-	same(t, "asked", g.allDue(), []string{"create api / 1 · zsh @mbp", "card 102"})
+	same(t, "asked", g.allDue(), []string{"create 1 · api / zsh @mbp", "card 102"})
 	if card, _ := g.cardOf("core/t7@1"); card != 502 {
 		t.Errorf("the store holds the message %d, want 502", card)
 	}
@@ -311,7 +311,7 @@ func TestAStartMessagePostedIntoATopicThatWasLostMeanwhileIsNotKept(t *testing.T
 			g.k.Lost(101)
 		}
 	}
-	same(t, "asked", g.settle(), []string{"card 101", "create api / 1 · zsh @mbp"})
+	same(t, "asked", g.settle(), []string{"card 101", "create 1 · api / zsh @mbp"})
 	g.bot.during = nil
 	if card, _ := g.cardOf("core/t7@1"); card != 0 {
 		t.Errorf("the new topic holds the message %d of the lost one", card)
@@ -342,7 +342,7 @@ func TestTheStoreKeepsTheStartMessage(t *testing.T) {
 // The topic of a terminal that ended is on its way out, also while
 // Telegram refuses to delete it. Nothing is posted into it meanwhile.
 func TestATopicThatWaitsForItsDeletionGetsNoStartMessage(t *testing.T) {
-	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "api / 1 · zsh @mbp"})
+	g := offering(t, Topic{ID: "core/t7@1", Thread: 77, Name: "1 · api / zsh @mbp"})
 	g.k.Seen(tab("t7", 1, "api / 1"))
 	g.bot.fail = []error{refusal("deleteForumTopic")}
 	g.k.Ended("core", "t7")

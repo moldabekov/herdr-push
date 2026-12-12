@@ -24,6 +24,7 @@ The first release of this fork. It starts from [herdr-push v0.1.0](https://githu
 ### Topics
 
 - `layout = "topics"`: a Telegram topic for every terminal of the herdr window, on this machine and on the others herdr reaches. A topic is renamed when its terminal changes and deleted when it ends. `herdr-push topics clear` undoes all of it.
+- A topic is named tab first: `⚠️ 1 · api / claude-code @mbp`. Telegram cuts a long name in its list, and the tab is what tells the topics of one space apart.
 - A notification arrives in the topic of its terminal, and is answered there.
 - `/read` written into a topic shows the terminal of that topic, also a shell.
 - `start = ["claude"]`: the topic of a terminal without an agent gets buttons that type one of the listed commands into its shell, after a fresh look shows that the shell sits at its prompt.
