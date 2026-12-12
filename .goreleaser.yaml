@@ -16,7 +16,7 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, NOTICE, README.md, "docs/*.md"]
+    files: [LICENSE, NOTICE, THIRD_PARTY_LICENSES, README.md, "docs/*.md"]
 
 checksum:
   name_template: checksums.txt

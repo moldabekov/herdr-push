@@ -33,7 +33,7 @@ endif
 BUILD := CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)'
 
 .DEFAULT_GOAL := build
-.PHONY: build install dist release test race cover vet fmt fmt-check tidy check vuln clean help
+.PHONY: build install dist release test race cover vet fmt fmt-check tidy licenses licenses-check check vuln clean help
 
 build: ## build ./herdr-push for this machine, stripped and static
 	$(BUILD) -o $(BINARY) .
@@ -85,7 +85,18 @@ tidy: ## tidy go.mod and check the modules against go.sum
 	$(GO) mod tidy
 	$(GO) mod verify
 
-check: fmt-check vet race ## what CI runs: format, vet, tests with the race detector
+# THIRD_PARTY_LICENSES holds the licences of the code that the binaries of
+# every platform in PLATFORMS hold beside our own.
+licenses: ## write THIRD_PARTY_LICENSES
+	@sh scripts/licenses.sh $(PLATFORMS) > THIRD_PARTY_LICENSES.new
+	@mv -f THIRD_PARTY_LICENSES.new THIRD_PARTY_LICENSES
+
+licenses-check: ## fail when THIRD_PARTY_LICENSES is not what make licenses writes
+	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; \
+	sh scripts/licenses.sh $(PLATFORMS) > "$$out" || exit 1; \
+	cmp -s "$$out" THIRD_PARTY_LICENSES || { echo "THIRD_PARTY_LICENSES is not up to date: run make licenses"; exit 1; }
+
+check: fmt-check vet licenses-check race ## what CI runs: format, vet, licences, tests with the race detector
 
 vuln: ## look for known vulnerabilities in the code that is reached
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
