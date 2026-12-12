@@ -118,11 +118,11 @@ layout = "topics"     # a topic for every terminal; needs reply = true and the h
 start = ["claude"]    # buttons that start an agent in a shell
 ```
 
-Each of the last three lines turns on more, and each can be left out. The other services are in [docs/services.md](docs/services.md).
+Each of the last three lines turns on more. Leave them out from the bottom up: `start` needs `layout = "topics"`, and that needs `reply = true`. The other services are in [docs/services.md](docs/services.md).
 
 ## Configuration
 
-The config is `~/.config/herdr-push/config.toml`, or the file that `-config <path>` names. `herdr-push init` writes one with every key in it, commented.
+The config is `~/.config/herdr-push/config.toml`, or the file that `-config <path>` names. `herdr-push init` writes a starter file with the usual keys in it, commented.
 
 | Key | Default | What it sets |
 | :-- | :-- | :-- |
