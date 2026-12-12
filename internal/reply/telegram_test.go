@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
-	"github.com/yatping/herdr-push/internal/watch"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/watch"
 )
 
 // fakeBackend is a terminal: it shows a screen and records what is typed.

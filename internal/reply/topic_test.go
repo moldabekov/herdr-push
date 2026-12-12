@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // topicsOf is the topics of a test: the terminal of each, by its thread.

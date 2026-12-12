@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/config"
+	"github.com/moldabekov/herdr-push/internal/config"
 )
 
 func TestTheCommandLineIsACommandItsSubcommandAndFlags(t *testing.T) {

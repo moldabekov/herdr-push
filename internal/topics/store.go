@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // Topic is the topic of one terminal.

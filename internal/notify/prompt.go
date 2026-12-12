@@ -5,8 +5,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/screen"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/screen"
 )
 
 // PromptScreen returns the end of an agent's screen as a notification shows

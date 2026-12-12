@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/config"
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
-	"github.com/yatping/herdr-push/internal/reply"
-	"github.com/yatping/herdr-push/internal/topics"
+	"github.com/moldabekov/herdr-push/internal/config"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/reply"
+	"github.com/moldabekov/herdr-push/internal/topics"
 )
 
 // firstThread is the topic the first createForumTopic of a botAPI makes;

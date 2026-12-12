@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/herdr"
 )
 
 // An address such as t7 tells a person nothing: the herdr window does not

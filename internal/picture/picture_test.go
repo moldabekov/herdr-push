@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/yatping/herdr-push/internal/cells"
-	"github.com/yatping/herdr-push/internal/screen"
+	"github.com/moldabekov/herdr-push/internal/cells"
+	"github.com/moldabekov/herdr-push/internal/screen"
 )
 
 func decode(t *testing.T, text string) image.Image {

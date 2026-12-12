@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 func write(t *testing.T, content string) string {

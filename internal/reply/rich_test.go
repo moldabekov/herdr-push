@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yatping/herdr-push/internal/cells"
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
-	"github.com/yatping/herdr-push/internal/watch"
+	"github.com/moldabekov/herdr-push/internal/cells"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/watch"
 	"strconv"
 )
 

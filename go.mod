@@ -1,4 +1,4 @@
-module github.com/yatping/herdr-push
+module github.com/moldabekov/herdr-push
 
 go 1.27.5
 

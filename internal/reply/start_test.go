@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
-	"github.com/yatping/herdr-push/internal/notify"
+	"github.com/moldabekov/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/notify"
 )
 
 // card is a message with start buttons that the bot does not remember: the

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yatping/herdr-push/internal/herdr"
+	"github.com/moldabekov/herdr-push/internal/herdr"
 )
 
 // asked is one call a richBot got.
