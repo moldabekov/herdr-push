@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -94,16 +95,22 @@ func topicsCmd(path, sub string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	fmt.Println("Stop a `herdr-push watch` that has layout = \"topics\" first, or give it another layout: it would make the topics again.")
-	say := func(format string, args ...any) { fmt.Printf("  "+format+"\n", args...) }
+	return clearTopics(ctx, c, os.Stdout)
+}
+
+// clearTopics deletes the topics of every Telegram service of the config, and
+// sets the settings of its bot back, saying what it does.
+func clearTopics(ctx context.Context, c *config.Config, out io.Writer) error {
+	fmt.Fprintln(out, "Stop a `herdr-push watch` that has layout = \"topics\" first, or give it another layout: it would make the topics again.")
+	say := func(format string, args ...any) { fmt.Fprintf(out, "  "+format+"\n", args...) }
 	services := 0
 	for _, n := range c.Notify {
-		bot, ok := n.Notifier().(*notify.Telegram)
+		bot, ok := notifierOf(n).(*notify.Telegram)
 		if !ok {
 			continue
 		}
 		services++
-		fmt.Printf("chat %s:\n", n.ChatID)
+		fmt.Fprintf(out, "chat %s:\n", n.ChatID)
 		done, err := topics.Clear(ctx, bot, stateOf(n, bot), say)
 		if err != nil {
 			return err
@@ -113,7 +120,7 @@ func topicsCmd(path, sub string) error {
 		}
 	}
 	if services == 0 {
-		fmt.Println("The config has no telegram service.")
+		fmt.Fprintln(out, "The config has no telegram service.")
 	}
 	return nil
 }
