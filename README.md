@@ -172,6 +172,7 @@ With `reply = true` on the Telegram service you can answer agents from the chat.
 | In the chat | What happens |
 | :-- | :-- |
 | a tap on `1 · Yes` | that key is pressed in the agent that asked. A reply with the number does the same |
+| a tap on a choice without a number, such as `Yes, I trust this folder` | the cursor is moved there with the arrow keys, and Enter takes it once the screen shows the cursor on it |
 | ⎋ Esc | Esc is pressed in the agent that asked |
 | ✏️ Input | the bot asks for your text, and types what you answer into the agent, with Enter |
 | 📄 Read, or a reply `/read` | the agent's screen as it is now comes as a new message |
@@ -230,8 +231,8 @@ How a release is made is in [RELEASING.md](RELEASING.md).
 
 This is early. What each release changed is in [CHANGELOG.md](CHANGELOG.md). [docs/status.md](docs/status.md) tells part by part what ran against a live Telegram bot and a real herdr window, and what only tests cover. In short:
 
-- **Ran live:** notifications in the rich layout and in topics; a tap on a choice, with the key reaching the terminal; Input; a finished turn written into the message of its prompt; topics made, renamed and deleted for a window of 30 terminals, 10 of them on other machines; the message with the start buttons, posted for the terminals without an agent and for no other.
-- **Covered by tests only:** a tap on a start button; `/read` in a topic without a reply, and the screen of a terminal without an agent; the refusal to type where no agent runs; sending again after Telegram's servers failed; the herdr TUI, which runs against a fake server that follows the published socket API.
+- **Ran live:** notifications in the rich layout and in topics; a tap on a choice, with the key reaching the terminal; Input; a finished turn written into the message of its prompt; topics made, renamed and deleted for a window of 30 terminals, 10 of them on other machines; the message with the start buttons, posted for the terminals without an agent and for no other; a tap on it that started `claude` in a shell, and one that was refused where `htop` ran; Input under the message that said what was started; a choice of Claude Code's question whether to trust a folder, a menu without numbers; topic names with the tab first.
+- **Covered by tests only:** `/read` written into a topic; the refusal to type where no agent runs; sending again after Telegram's servers failed; the herdr TUI, which runs against a fake server that follows the published socket API.
 
 The tests run the watcher, the notifier and the reply side together against a fake Telegram API and a fake terminal. They pass on macOS and Linux.
 

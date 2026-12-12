@@ -406,7 +406,7 @@ func (t *Telegram) Text(m Message, reply bool) string {
 		b.WriteString("\n<i>" + terminalHint(m, reply) + "</i>")
 	case !reply || m.Event == "test":
 	case m.Event == "blocked":
-		b.WriteString("\n<i>" + hintPrompt + "</i>")
+		b.WriteString("\n<i>" + promptHint(m) + "</i>")
 	default:
 		b.WriteString("\n<i>" + hintOther + "</i>")
 	}
@@ -416,11 +416,22 @@ func (t *Telegram) Text(m Message, reply bool) string {
 // The line under a notification that says how to answer it.
 const (
 	hintPrompt = "Tap a choice or reply with its number · /type your text · /keys esc · /read"
-	hintOther  = "Tap Input or reply to send it a message · /keys esc · /read"
+	// Under a menu whose choices have no numbers: a reply with a number
+	// picks nothing there.
+	hintMenu  = "Tap a choice · /type your text · /keys esc · /read"
+	hintOther = "Tap Input or reply to send it a message · /keys esc · /read"
 	// Under the screen of a terminal in which no agent runs.
 	hintTerminal = "No agent runs here, so nothing is typed into it · /read"
 	hintStart    = "No agent runs here. ▶ starts one · /read"
 )
+
+// promptHint is the line under a prompt that says how to answer it.
+func promptHint(m Message) string {
+	if ReadPrompt(m.Screen).Arrows {
+		return hintMenu
+	}
+	return hintPrompt
+}
 
 // SendText posts HTML text, optionally as a reply, and returns the message id.
 func (t *Telegram) SendText(ctx context.Context, text string, replyTo int64) (int64, error) {
@@ -674,10 +685,15 @@ func rowsOf(m Message, answers bool) [][]Button {
 func Buttons(m Message) [][]Button {
 	var rows [][]Button
 	yes := false
-	for _, o := range Options(m.Screen) {
+	p := ReadPrompt(m.Screen)
+	for _, o := range p.Options {
 		colour := style(o, yes)
 		yes = yes || colour == styleYes
-		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: "key:" + o.Key, Style: colour}})
+		data := "key:" + o.Key
+		if p.Arrows {
+			data = o.Key
+		}
+		rows = append(rows, []Button{{Text: truncate(o.Label, 40), Data: data, Style: colour}})
 	}
 	last := []Button{{Text: "⎋ Esc", Data: "key:esc"}}
 	if m.Screen != "" {
@@ -698,13 +714,26 @@ type Option struct {
 type Prompt struct {
 	Options []Option
 	Above   []string // the lines above the choices, nearest first, without frames
+	// Arrows says that the choices have no numbers: the arrow keys move a
+	// cursor onto one, and Enter takes the one it is on. The key of such a
+	// choice is DataPick and its place, never a digit.
+	Arrows bool
+	// Cursor is the place of the choice the cursor is on, from 0, in a menu
+	// without numbers.
+	Cursor int
 }
+
+// DataPick starts the data of a button for a choice without a number,
+// followed by its place, from 1: "pick:2".
+const DataPick = "pick:"
 
 // Same reports whether two screens ask the same thing: the same choices under
 // the same lines. "1. Yes" reads the same under any question, so the choices
-// alone do not tell. A screen without choices is the same as nothing.
+// alone do not tell. A screen without choices is the same as nothing. Where
+// the cursor of a menu without numbers is does not count: it moves while one
+// of its choices is picked.
 func (p Prompt) Same(q Prompt) bool {
-	return len(p.Options) > 0 && slices.Equal(p.Options, q.Options) && slices.Equal(p.Above, q.Above)
+	return len(p.Options) > 0 && p.Arrows == q.Arrows && slices.Equal(p.Options, q.Options) && slices.Equal(p.Above, q.Above)
 }
 
 const (
@@ -753,8 +782,19 @@ func lastList(lines []string) (opts []Option, first, last int, cursor bool) {
 // it is the last thing on the screen: nothing but a frame may follow it, or,
 // when a cursor marks one of its lines, a few lines of hints. A list further
 // up is the agent's own text, and its numbers are not choices.
+//
+// A screen without such a list may end in a menu without numbers, see
+// arrowMenu.
 func ReadPrompt(screen string) Prompt {
 	lines := strings.Split(screen, "\n")
+	if p := numberedMenu(lines); len(p.Options) > 0 {
+		return p
+	}
+	return arrowMenu(lines)
+}
+
+// numberedMenu reads the numbered menu at the end of a screen, see ReadPrompt.
+func numberedMenu(lines []string) Prompt {
 	opts, first, last, cursor := lastList(lines)
 	if len(opts) == 0 {
 		return Prompt{}
@@ -768,13 +808,19 @@ func ReadPrompt(screen string) Prompt {
 	if below > maxBelow || below > 0 && !cursor {
 		return Prompt{}
 	}
+	return Prompt{Options: opts, Above: linesAbove(lines, first)}
+}
+
+// linesAbove returns the lines of text above line first, nearest first, at
+// most aboveLines of them, without frames.
+func linesAbove(lines []string, first int) []string {
 	var above []string
 	for i := first - 1; i >= 0 && len(above) < aboveLines; i-- {
 		if b := bare(lines[i]); b != "" {
 			above = append(above, b)
 		}
 	}
-	return Prompt{Options: opts, Above: above}
+	return above
 }
 
 // Options finds the numbered choices a screen offers, see ReadPrompt.

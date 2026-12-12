@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -189,7 +190,11 @@ func TestAQuestionShowsWhatEachChoiceMeans(t *testing.T) {
 
 func TestAPromptWithoutReadableChoicesOpensItsPicture(t *testing.T) {
 	bot, _ := richly(t)
-	l := bot.Layout(about(t, "blocked", "trust"), true)
+	// The trust question without its cursor: nothing marks a choice, so
+	// none can be read.
+	m := about(t, "blocked", "trust")
+	m.Screen, m.Full = strings.ReplaceAll(m.Screen, "❯", " "), strings.ReplaceAll(m.Full, "❯", " ")
+	l := bot.Layout(m, true)
 	if !strings.Contains(page(l), `<details open><summary>Full screen</summary>`) {
 		t.Errorf("without buttons for its choices, the picture is all there is to go by, so it must be open:\n%s", page(l))
 	}
@@ -198,6 +203,24 @@ func TestAPromptWithoutReadableChoicesOpensItsPicture(t *testing.T) {
 	}
 	if !strings.Contains(page(l), "approve Bash") {
 		t.Error("nothing in the message shows what is asked, so herdr's summary must stay")
+	}
+}
+
+func TestTheTrustQuestionHasAButtonForEachChoice(t *testing.T) {
+	bot, _ := richly(t)
+	l := bot.Layout(about(t, "blocked", "trust"), true)
+	var data []string
+	for _, row := range l.Rows {
+		for _, b := range row {
+			data = append(data, b.Text+"|"+b.Data)
+		}
+	}
+	want := []string{"No, exit|pick:1", "Yes, I trust this folder|pick:2", "⎋ Esc|key:esc", "📄 Read|read"}
+	if !slices.Equal(data, want) {
+		t.Errorf("buttons %q, want %q", data, want)
+	}
+	if strings.Contains(page(l), "reply with its number") {
+		t.Errorf("the message asks for a number the screen does not show:\n%s", page(l))
 	}
 }
 
