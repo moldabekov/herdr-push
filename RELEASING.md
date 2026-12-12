@@ -19,4 +19,4 @@ GoReleaser publishes the GitHub release: an archive for macOS, Linux and Windows
 
 A tag cannot be taken back. The Go module proxy keeps a version once anyone has fetched it, and `go install github.com/moldabekov/herdr-push@latest` gives that code from then on. Tag what was run.
 
-Versions go on after `v0.1.0`, the last release of the project this one was forked from.
+Versions go on after `v0.1.0`, the last release of the project this one was forked from. Push the one new tag and never `--tags`: a clone that also follows the original holds its `v0.1.0`, and the `go.mod` of that commit names the original's path. With that tag here and no newer one, `go install …@latest` would pick it and fail.
