@@ -11,6 +11,8 @@ A Telegram notification is laid out for reading on a phone:
 - for a prompt: the command it wants to run or the change it wants to make, as code; then the question, and what each choice means where the screen says so
 - **Full screen**: a picture of the agent's screen, folded away. It is open when nothing else on the message shows what is asked.
 
+![The picture of a Claude Code screen that asks whether to run a command, as a notification carries it](images/screen.png)
+
 A prompt and an error ring, and each is a message of its own. A finished turn makes no sound.
 
 When the agent's last message is still the last one in the chat, the finished turn is written into that message: heading, text and picture are replaced, and its buttons go. A choice you tapped on it stays at the end of the message, see "Reply from Telegram". When anything came after that message, from the bot or from anyone in the chat, the finished turn is a new message: a changed message stays where it is, and nobody would look for news there. If Telegram refuses the change, for example because you deleted the message, the turn is a new message too.

@@ -26,7 +26,7 @@ The herdr mobile app shows a banner only while it is open, because iOS closes SS
 ## What it does
 
 - **It notifies** when an agent starts waiting for you, finishes a turn, or reports an error. Only changes notify, and a turn that took less than `min_working` seconds (default 30) stays quiet. See [docs/notifications.md](docs/notifications.md).
-- **It shows what is asked.** A Telegram notification is laid out for a phone: what the agent wrote last, the command it wants to run or the change it wants to make, the question with its choices, and a picture of the screen. These parts are read out of a Claude Code screen. Any other agent gets a heading and the picture. Nothing is guessed.
+- **It shows what is asked.** A Telegram notification is laid out for a phone: what the agent wrote last, the command it wants to run or the change it wants to make, the question with its choices, and a picture of the screen. These parts are read out of a Claude Code screen. Any other agent gets a heading and the [picture](docs/images/screen.png). Nothing is guessed.
 - **You answer from the chat.** With `reply = true` a prompt has a button for every numbered choice, plus Esc and Read. A finished turn has Input, which types your next message into the agent, and Read, which sends its screen as it is now. See [Reply from Telegram](#reply-from-telegram).
 - **Every terminal has a topic.** With `layout = "topics"` the chat with your bot gets a topic for every tab and pane of the herdr window. A topic is named after the place of its terminal, the program in it and its machine, and marked with what its agent tells. A notification arrives in the topic of its terminal, and a topic goes when its terminal ends. See [Topics](#topics).
 - **It starts agents.** With `start = ["claude"]` the topic of a terminal without an agent has a button that types that command into the shell there.
@@ -70,7 +70,9 @@ It has three dependencies beside the Go standard library: [BurntSushi/toml](http
 
 ## Install
 
-No release has been published from this repository yet, so there is nothing to download: build it. That needs Go. `go.mod` names Go 1.27.5, and Go 1.21 or newer fetches that toolchain by itself.
+**Download** the archive for your system from [Releases](https://github.com/moldabekov/herdr-push/releases): macOS, Linux or Windows, on amd64 or arm64. Check it against `checksums.txt`, unpack it, and put `herdr-push` on your `PATH`. The archives are built on the maintainer's machine, not by CI, and they are not signed or notarized: macOS can refuse to start a binary that came through a browser, and `xattr -d com.apple.quarantine herdr-push` lets it start.
+
+**Go**: `go.mod` names Go 1.27.5, and Go 1.21 or newer fetches that toolchain by itself.
 
 ```sh
 go install github.com/moldabekov/herdr-push@latest
@@ -189,7 +191,7 @@ Replies are a remote keyboard, so herdr-push limits them:
 - **Only where an agent runs.** Nothing is typed or pressed in a terminal without an agent: to a shell your text would be a command. The one exception is a command you listed in `start`, typed into a shell that sits at its prompt.
 - **Only what you sent while it ran.** Messages sent while herdr-push was not running are skipped.
 
-The checks do not cover everything. **Telegram sees** every notification, every screen and every reply. **Your Telegram account is the key**: whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, and keep the token out of the config file. [docs/telegram.md](docs/telegram.md) has every rule in full, and under "What remains" what they cannot rule out.
+The checks do not cover everything. **Telegram sees** every notification, every screen and every reply. **Your Telegram account is the key**: whoever controls it, or the bot token, can do what you can do in a reply. Protect the account with two-step verification, and keep the token out of the config file. [docs/telegram.md](docs/telegram.md) has every rule in full, and under "What remains" what they cannot rule out. To report a flaw in them, see [SECURITY.md](SECURITY.md).
 
 ## Topics
 
@@ -210,7 +212,7 @@ herdr-push sends nothing while it does not run. [docs/running.md](docs/running.m
 ```sh
 make            # ./herdr-push for this machine
 make install    # into ~/.local/bin, or BINDIR=/some/folder
-make check      # gofmt, go vet and the tests with the race detector: what CI runs
+make check      # gofmt, go vet, the licence file and the tests with the race detector: what CI runs
 make dist       # macOS, Linux and Windows on amd64 and arm64, into dist/, with checksums
 make vuln       # govulncheck
 make help       # every target
@@ -226,7 +228,7 @@ How a release is made is in [RELEASING.md](RELEASING.md).
 
 ## Status
 
-This is early. [docs/status.md](docs/status.md) tells part by part what ran against a live Telegram bot and a real herdr window, and what only tests cover. In short:
+This is early. What each release changed is in [CHANGELOG.md](CHANGELOG.md). [docs/status.md](docs/status.md) tells part by part what ran against a live Telegram bot and a real herdr window, and what only tests cover. In short:
 
 - **Ran live:** notifications in the rich layout and in topics; a tap on a choice, with the key reaching the terminal; Input; a finished turn written into the message of its prompt; topics made, renamed and deleted for a window of 30 terminals, 10 of them on other machines; the message with the start buttons, posted for the terminals without an agent and for no other.
 - **Covered by tests only:** a tap on a start button; `/read` in a topic without a reply, and the screen of a terminal without an agent; the refusal to type where no agent runs; sending again after Telegram's servers failed; the herdr TUI, which runs against a fake server that follows the published socket API.
@@ -252,4 +254,4 @@ The original gave the project its shape: the two herdr backends, the six service
 
 ## License
 
-Apache-2.0, like the original. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0, like the original. See [LICENSE](LICENSE) and [NOTICE](NOTICE). A binary also holds code of Go, of three modules and of the Go Mono font; their licences are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
