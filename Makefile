@@ -33,7 +33,7 @@ endif
 BUILD := CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)'
 
 .DEFAULT_GOAL := build
-.PHONY: build install dist release test race cover vet fmt fmt-check tidy licenses licenses-check check vuln clean help
+.PHONY: build install dist notes release test race cover vet fmt fmt-check tidy licenses licenses-check check vuln clean help
 
 build: ## build ./herdr-push for this machine, stripped and static
 	$(BUILD) -o $(BINARY) .
@@ -60,8 +60,20 @@ dist: ## build every platform into dist/, with checksums
 	@cd $(DIST) && { sha256sum $(BINARY)-* 2>/dev/null || shasum -a 256 $(BINARY)-*; } > checksums.txt
 	@echo "  $(DIST)/checksums.txt"
 
+# The tag of HEAD, for notes and release; TAG=v0.X.Y names one before it is made.
+TAG ?=
+
+notes: ## print the notes of the release: the section of CHANGELOG.md for TAG, or the tag at HEAD
+	@tag="$(TAG)"; [ -n "$$tag" ] || tag=$$(git describe --tags --exact-match 2>/dev/null) || { echo "HEAD has no tag; name one with TAG=" >&2; exit 1; }; \
+	sh scripts/notes.sh "$$tag"
+
+# The notes go through a file outside the tree: GoReleaser refuses a tree
+# with a file that is not committed.
 release: ## publish the tag at HEAD with GoReleaser, see RELEASING.md
-	goreleaser release --clean
+	@tag=$$(git describe --tags --exact-match 2>/dev/null) || { echo "HEAD has no tag" >&2; exit 1; }; \
+	notes=$$(mktemp); trap 'rm -f "$$notes"' EXIT; \
+	sh scripts/notes.sh "$$tag" > "$$notes" || exit 1; \
+	goreleaser release --clean --release-notes "$$notes" $(RELEASE_FLAGS)
 
 test: ## run the tests
 	$(GO) test ./...
@@ -106,4 +118,4 @@ clean: ## remove what build and dist made
 	rm -rf $(DIST)
 
 help: ## list the targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

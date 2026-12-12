@@ -16,12 +16,15 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, NOTICE, THIRD_PARTY_LICENSES, README.md, "docs/*.md"]
+    files: [LICENSE, NOTICE, THIRD_PARTY_LICENSES, README.md, CHANGELOG.md, SECURITY.md, "docs/*.md", "docs/images/*"]
 
 checksum:
   name_template: checksums.txt
 
-changelog:
-  use: github
-  filters:
-    exclude: ["^docs:", "^test:", "^ci:"]
+# The release notes are the section of CHANGELOG.md for the tag: `make
+# release` passes them with --release-notes, and GoReleaser then writes no
+# changelog of its own.
+release:
+  github:
+    owner: moldabekov
+    name: herdr-push
