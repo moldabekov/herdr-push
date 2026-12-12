@@ -218,6 +218,8 @@ make help       # every target
 
 `make` builds for size and for the same result anywhere: no symbol table and no debug data (`-s -w`), no paths of the machine that built it (`-trimpath`), no build id, no C library (`CGO_ENABLED=0`). On an Apple Silicon Mac the binary is 8.2 MB, where a plain `go build` gives 12.1 MB. Two builds of one commit, in two folders, give the same bytes.
 
+`go install` builds without these flags and gives 12.1 MB. `go install -trimpath -ldflags='-s -w' github.com/moldabekov/herdr-push@latest` gives a binary about as small as `make` does.
+
 `make dist PACK=1` also packs the Linux binaries with [upx](https://upx.github.io), to about 3 MB. A packed binary unpacks itself into memory every time it starts, and some virus scanners distrust packed files. A packed macOS binary does not start, so those are left as they are.
 
 How a release is made is in [RELEASING.md](RELEASING.md).
