@@ -9,6 +9,7 @@ The first release of this fork. It starts from [herdr-push v0.1.0](https://githu
 - A key is pressed only from the newest message that showed what the agent asks, once, and only when the screen, read again at that moment, still shows the same choices. Otherwise you get the screen as it is now.
 - A reply acts only on the machines in `reply_machines`: this machine unless you list others, or `"*"` for all. With `reply = true` a group chat needs `allowed_users`.
 - A plain reply is not typed into a prompt with choices, where a `2` would pick the second choice. `/type` does that.
+- A menu whose choices have no numbers, such as the question of Claude Code whether to trust a folder, has a button for each choice. A tap moves the cursor there one line at a time, and Enter goes down only when the screen shows the cursor on the tapped choice.
 - Nothing is typed or pressed in a terminal where no agent runs.
 - ✏️ Input under a message asks for your text and types it into the agent whole, as its next message. 📄 Read beside it sends the screen as it is now.
 - A message says what became of its prompt: answered from here, with the choice you tapped; no longer asked; or not answered from here.

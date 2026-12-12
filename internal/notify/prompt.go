@@ -2,6 +2,7 @@ package notify
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -38,7 +39,7 @@ func (p Prompt) Question() string {
 // a label the terminal wrapped. A line belongs to a choice when it is
 // indented further than the choice's number. Without a menu, Notes is nil.
 func Notes(screen string) map[string]string {
-	if len(ReadPrompt(screen).Options) == 0 {
+	if p := ReadPrompt(screen); len(p.Options) == 0 || p.Arrows {
 		return nil
 	}
 	lines := strings.Split(screen, "\n")
@@ -85,6 +86,9 @@ var (
 // colour: a colour must not claim more than the label does.
 func style(o Option, yesSeen bool) string {
 	_, text, _ := strings.Cut(o.Label, " · ")
+	if strings.HasPrefix(o.Key, DataPick) {
+		text = o.Label // a choice without a number has nothing before its text
+	}
 	switch {
 	case saysNo.MatchString(text):
 		return styleNo
@@ -94,4 +98,84 @@ func style(o Option, yesSeen bool) string {
 		return styleAlsoYes
 	}
 	return styleYes
+}
+
+// A menu without numbers: a cursor marks one of its choices, and the arrow
+// keys and Enter pick one. Claude Code asks whether to trust a folder this
+// way.
+
+const (
+	// cursorMark is the cursor of such a menu. Only this one: ">" and "*"
+	// start lines of ordinary text.
+	cursorMark = "❯"
+	// maxArrowChoices is the most choices such a menu has.
+	maxArrowChoices = 9
+)
+
+var (
+	// cursorLine matches the line the cursor is on: its text is group 1.
+	cursorLine = regexp.MustCompile(`^[\s│|]*` + cursorMark + `\s+(\S.*?)[\s│|]*$`)
+	// choiceText is the text of any other line, without its frame.
+	choiceText = regexp.MustCompile(`^[\s│|]*(\S.*?)[\s│|]*$`)
+)
+
+// arrowMenu reads the menu without numbers at the end of a screen. It is
+// read narrowly, because Enter takes whatever the cursor is on: the last
+// line with the cursor, and the lines right above and below it whose text
+// starts where the cursor's does, two to nine of them in all, with at most a
+// few lines of hints under them. The input line of Claude Code has the
+// cursor too, alone.
+func arrowMenu(lines []string) Prompt {
+	at := -1
+	for i := len(lines) - 1; i >= 0 && at < 0; i-- {
+		if strings.Contains(lines[i], cursorMark) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return Prompt{}
+	}
+	m := cursorLine.FindStringSubmatchIndex(lines[at])
+	if m == nil {
+		return Prompt{}
+	}
+	column := utf8.RuneCountInString(lines[at][:m[2]])
+	first, last := at, at
+	for first > 0 && inMenu(lines[first-1], column) {
+		first--
+	}
+	for last < len(lines)-1 && inMenu(lines[last+1], column) {
+		last++
+	}
+	if n := last - first + 1; n < 2 || n > maxArrowChoices || textLines(lines[last+1:]) > maxBelow {
+		return Prompt{}
+	}
+	p := Prompt{Above: linesAbove(lines, first), Arrows: true, Cursor: at - first}
+	for i := first; i <= last; i++ {
+		var label string
+		if i == at {
+			label = lines[i][m[2]:m[3]]
+		} else {
+			label = choiceText.FindStringSubmatch(lines[i])[1]
+		}
+		p.Options = append(p.Options, Option{Key: DataPick + strconv.Itoa(i-first+1), Label: label})
+	}
+	return p
+}
+
+// inMenu reports whether a line is another choice of a menu without numbers
+// whose text starts at column.
+func inMenu(line string, column int) bool {
+	return bare(line) != "" && !strings.Contains(line, cursorMark) && indent(line) == column
+}
+
+// textLines counts the lines that hold text.
+func textLines(lines []string) int {
+	n := 0
+	for _, line := range lines {
+		if bare(line) != "" {
+			n++
+		}
+	}
+	return n
 }

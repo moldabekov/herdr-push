@@ -650,7 +650,9 @@ Only the newest message that shows what an agent asks can answer it, once. /read
 
 const (
 	notATyping = "It waits for an answer, so your text was not typed into it. Tap a choice or reply with its number. To type into what it asks, reply /type your text."
-	screensOff = "Screens are not sent (screen_lines = 0)."
+	// The same under a menu whose choices have no numbers.
+	notATypingMenu = "It waits for an answer, so your text was not typed into it. Tap a choice. To type into what it asks, reply /type your text."
+	screensOff     = "Screens are not sent (screen_lines = 0)."
 	// About a terminal in which no agent runs, and a topic without one.
 	noAgent     = "No agent runs in that terminal, so nothing was typed or pressed. /read shows its screen."
 	noAgentTap  = "No agent runs there any more."
@@ -947,6 +949,9 @@ func (t *Telegram) choose(ctx context.Context, s seen, p notify.Prompt, key stri
 			return "", errEarlier // the message never offered that
 		}
 		name = p.Options[i].Label
+		if p.Arrows {
+			return name, t.pick(ctx, s, p, i)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, actTimeout)
 	defer cancel()
@@ -982,6 +987,8 @@ func (t *Telegram) tap(ctx context.Context, c *callback) {
 		t.tapInput(ctx, c, s)
 	case strings.HasPrefix(c.Data, "key:"):
 		t.tapKey(ctx, c, s, strings.TrimPrefix(c.Data, "key:"))
+	case strings.HasPrefix(c.Data, notify.DataPick):
+		t.tapChoice(ctx, c, s, c.Data)
 	default:
 		t.answerTap(ctx, c, "Unknown button.")
 	}
@@ -1315,13 +1322,19 @@ func labelOf(p notify.Prompt, key string) string {
 	return ""
 }
 
-// tapKey acts on a choice or Esc button.
+// tapKey acts on the button of a numbered choice or Esc.
 func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
-	note := c.Message.MessageID
 	if k != "esc" && (len(k) != 1 || k[0] < '1' || k[0] > '9') {
 		t.answerTap(ctx, c, "Unknown button.")
 		return
 	}
+	t.tapChoice(ctx, c, s, k)
+}
+
+// tapChoice acts on the button of a choice: k is the digit of a numbered
+// one, esc, or the data of one without a number (notify.DataPick).
+func (t *Telegram) tapChoice(ctx context.Context, c *callback, s seen, k string) {
+	note := c.Message.MessageID
 	// A choice only means something while the agent still asks. Pressed
 	// later, the digit would land in whatever it shows now.
 	if !s.waits() {
@@ -1339,11 +1352,15 @@ func (t *Telegram) tapKey(ctx context.Context, c *callback, s seen, k string) {
 		t.answerTap(ctx, c, what+": "+err.Error())
 		t.settle(ctx, note, markGone, notAnswered)
 	default:
-		t.answerTap(ctx, c, "Pressed "+k)
+		did := "Pressed " + k
+		if strings.HasPrefix(k, notify.DataPick) {
+			did = "Chose " + name // its data means nothing to a person
+		}
+		t.answerTap(ctx, c, did)
 		// The message that asked says what was chosen. One that cannot,
 		// a plain one, is answered by a message as before.
 		if !t.chosen(ctx, note, choiceLine(k, name)) {
-			t.say(ctx, note, "⌨️ Pressed "+html.EscapeString(name)+" in "+html.EscapeString(t.label(s.agent)))
+			t.say(ctx, note, "⌨️ "+html.EscapeString(strings.Replace(did, k, name, 1))+" in "+html.EscapeString(t.label(s.agent)))
 		}
 		t.logf("telegram: button %s -> %s", k, s.agent.Key())
 	}
@@ -1518,6 +1535,10 @@ func (t *Telegram) plain(ctx context.Context, r answer, text string) {
 		t.refused(ctx, r, false, errEarlier, "Nothing was typed")
 		return
 	}
+	if p.Arrows {
+		t.say(ctx, r.id, notATypingMenu) // its choices are picked by their buttons alone
+		return
+	}
 	if !slices.ContainsFunc(p.Options, func(o notify.Option) bool { return o.Key == text }) {
 		t.say(ctx, r.id, notATyping)
 		return
@@ -1598,4 +1619,85 @@ func (t *Telegram) list() string {
 		b.WriteString("\n")
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// A menu without numbers is answered with the arrow keys and Enter, and Enter
+// takes whatever the cursor is on. Where an arrow takes the cursor is not
+// known in advance: a label too long for its line reads as two choices, and
+// a key can be lost. So the cursor is moved one line at a time, each move is
+// seen on the screen before the next, and Enter goes down only when the
+// screen shows the cursor on the choice that was tapped, under the same
+// lines as the message showed.
+
+const (
+	// moveWait is how long the cursor has to move after an arrow.
+	moveWait = 2 * time.Second
+	// movePoll is how often the screen is read meanwhile.
+	movePoll = 50 * time.Millisecond
+)
+
+var (
+	errStuck  = errors.New("the cursor did not move, so nothing was chosen")
+	errAstray = errors.New("the cursor did not get to that choice, so nothing was chosen")
+)
+
+// pick moves the cursor of a menu without numbers onto its choice number
+// target, from 0, and takes it with Enter.
+func (t *Telegram) pick(ctx context.Context, s seen, p notify.Prompt, target int) error {
+	now, err := t.menuNow(ctx, s, p)
+	for moves := 0; err == nil && now.Cursor != target; moves++ {
+		if moves == len(p.Options) {
+			return errAstray
+		}
+		arrow := "down"
+		if target < now.Cursor {
+			arrow = "up"
+		}
+		if err = t.press1(ctx, s, arrow); err == nil {
+			now, err = t.moved(ctx, s, p, now.Cursor)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return t.press1(ctx, s, "enter")
+}
+
+// menuNow reads the screen, and returns the menu on it while it is the one
+// the message showed and the agent's status has not changed.
+func (t *Telegram) menuNow(ctx context.Context, s seen, p notify.Prompt) (notify.Prompt, error) {
+	screen, err := t.read(ctx, s)
+	if err != nil {
+		return notify.Prompt{}, fmt.Errorf("couldn't check its screen (reply /read to try again): %w", err)
+	}
+	now := notify.ReadPrompt(screen)
+	if cur, ok := t.find(s.agent.Key()); !ok || cur.rev != s.rev || !now.Same(p) {
+		return notify.Prompt{}, errEarlier
+	}
+	return now, nil
+}
+
+// moved waits until the screen shows the cursor away from the choice it was
+// on, and returns the menu then.
+func (t *Telegram) moved(ctx context.Context, s seen, p notify.Prompt, from int) (notify.Prompt, error) {
+	wait, cancel := context.WithTimeout(ctx, moveWait)
+	defer cancel()
+	for {
+		now, err := t.menuNow(ctx, s, p)
+		if err != nil || now.Cursor != from {
+			return now, err
+		}
+		select {
+		case <-wait.Done():
+			return now, errStuck
+		case <-time.After(movePoll):
+		}
+	}
+}
+
+// press1 presses one key in the agent.
+func (t *Telegram) press1(ctx context.Context, s seen, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, actTimeout)
+	defer cancel()
+	return s.backend.Keys(ctx, s.agent.Address, []string{key})
 }

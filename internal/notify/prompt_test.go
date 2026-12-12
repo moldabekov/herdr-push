@@ -22,7 +22,7 @@ func TestTheQuestionIsTheLineAboveTheChoices(t *testing.T) {
 		"bash":     "Do you want to proceed?",
 		"edit":     "Do you want to make this edit to main.go?",
 		"question": "Which database should the project use?",
-		"trust":    "", // no numbered choices, so no menu and no question
+		"trust":    "", // the line above its choices asks nothing
 	}
 	for name, want := range cases {
 		if got := ReadPrompt(sample(t, name)).Question(); got != want {

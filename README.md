@@ -172,6 +172,7 @@ With `reply = true` on the Telegram service you can answer agents from the chat.
 | In the chat | What happens |
 | :-- | :-- |
 | a tap on `1 · Yes` | that key is pressed in the agent that asked. A reply with the number does the same |
+| a tap on a choice without a number, such as `Yes, I trust this folder` | the cursor is moved there with the arrow keys, and Enter takes it once the screen shows the cursor on it |
 | ⎋ Esc | Esc is pressed in the agent that asked |
 | ✏️ Input | the bot asks for your text, and types what you answer into the agent, with Enter |
 | 📄 Read, or a reply `/read` | the agent's screen as it is now comes as a new message |

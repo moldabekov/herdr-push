@@ -91,7 +91,7 @@ Then `ctrl+c` clears the line of the shell, so that the command is not added to 
 
 The bot then says what was typed, in a message with Input and Read. An agent that has just come up has told nothing, so there is no notification to answer it by: this message is where its first task goes. Input asks for your text once the agent is up, and says to try again until then. Read shows the terminal, for example when the shell did not find the command.
 
-In a folder that Claude Code does not trust yet, it asks about the folder before anything else. herdr reports that as an agent that waits, so the question arrives as a notification like any other, and Input says that it asks something.
+In a folder that Claude Code does not trust yet, it asks about the folder before anything else. herdr reports that as an agent that waits, so the question arrives as a notification like any other, and Input says that it asks something. Its choices have no numbers, and each has a button: tap **Yes, I trust this folder**, see [Telegram](telegram.md#reply-from-telegram).
 
 What this cannot rule out:
 
